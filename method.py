@@ -10,6 +10,7 @@ import os
 os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
 
 import random
+import subprocess
 import threading
 import time
 from enum import Enum
@@ -73,7 +74,7 @@ MAX_SEQ_LEN = 1024  # wider tables need longer sequences
 TRAIN_TIME_FRACTION = 1.0  # full 10 min for training; eval doesn't count against budget
 MAX_GEN_TOKENS = 32  # max tokens to generate for a query (answers are short)
 VALIDATION_INTERVAL = 3  # check validation recall every N epochs (inference is expensive)
-MAX_EPOCHS_DEFAULT = 40  # safety cap, must complete within CURL 1200s timeout
+MAX_EPOCHS_DEFAULT = int(os.environ.get("MAX_EPOCHS", "40"))  # safety cap; override via MAX_EPOCHS env var
 MAX_TRAIN_TIME = 600  # 10 min hard cap on training time per commit
 
 # ---------------------------------------------------------------------------
@@ -90,6 +91,73 @@ def _ensure_special_token_ids(tokenizer):
             ids = tokenizer.encode(tok, add_special_tokens=False)
             if ids:
                 _SPECIAL_TOKEN_IDS[tok] = ids[0]
+
+# ---------------------------------------------------------------------------
+# GPU monitoring for training performance analysis
+# ---------------------------------------------------------------------------
+
+class GPUMonitor:
+    """Background GPU power/utilization sampler using nvidia-smi."""
+
+    def __init__(self, interval_ms=500):
+        self.samples = []
+        self._proc = None
+        self.interval_ms = interval_ms
+
+    def start(self):
+        cmd = [
+            "nvidia-smi",
+            "--query-gpu=index,power.draw,utilization.gpu,memory.used",
+            "--format=csv,noheader,nounits",
+            f"-lms", str(self.interval_ms),
+        ]
+        try:
+            self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        except FileNotFoundError:
+            self._proc = None
+
+    def stop(self):
+        if self._proc is None:
+            return
+        self._proc.terminate()
+        try:
+            out, _ = self._proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            self._proc.kill()
+            out, _ = self._proc.communicate()
+        for line in out.strip().split("\n"):
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) == 4:
+                try:
+                    self.samples.append({
+                        "gpu": int(parts[0]),
+                        "power_w": float(parts[1]),
+                        "util_pct": float(parts[2]),
+                        "mem_mib": float(parts[3]),
+                    })
+                except ValueError:
+                    pass
+
+    def summary(self):
+        if not self.samples:
+            return {}
+        gpus = sorted(set(s["gpu"] for s in self.samples))
+        result = {}
+        for g in gpus:
+            gs = [s for s in self.samples if s["gpu"] == g]
+            avg_power = sum(s["power_w"] for s in gs) / len(gs)
+            max_power = max(s["power_w"] for s in gs)
+            avg_util = sum(s["util_pct"] for s in gs) / len(gs)
+            avg_mem = sum(s["mem_mib"] for s in gs) / len(gs)
+            result[g] = {
+                "avg_power_w": round(avg_power, 1),
+                "max_power_w": round(max_power, 1),
+                "avg_util_pct": round(avg_util, 1),
+                "avg_mem_mib": round(avg_mem, 0),
+                "samples": len(gs),
+            }
+        return result
+
 
 # ---------------------------------------------------------------------------
 # LoRA setup via PEFT
@@ -130,6 +198,10 @@ def setup_training(model, tokenizer):
         else:
             n_trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
             print(f"Full finetune: {n_trainable/1e6:.1f}M trainable parameters")
+
+        # Enable TF32 for float32 matmuls (~3x speedup on H100/A100)
+        torch.set_float32_matmul_precision("high")
+
         return model
     else:
         config = LoraConfig(
@@ -945,30 +1017,6 @@ def finetune(model, tokenizer, training_data, time_budget=None,
         pbar = tqdm(total=max_epochs, unit="ep", desc="Fine-tuning",
                     bar_format="{l_bar}{bar}| {n}/{total} epochs [{elapsed}<{remaining}, {postfix}]")
 
-    # Dynamic batch sizing: scale down for long sequences (wide tables)
-    avg_seq_len = sum(len(t) for t, _ in training_data if len(t) >= 2) / max(len(training_data), 1)
-    if avg_seq_len > 300:
-        BATCH_SIZE = 4
-        GRAD_ACCUM_STEPS = 16
-    elif avg_seq_len > 150:
-        BATCH_SIZE = 8
-        GRAD_ACCUM_STEPS = 8
-    elif avg_seq_len > 80:
-        BATCH_SIZE = 16
-        GRAD_ACCUM_STEPS = 4
-    elif avg_seq_len > 40:
-        BATCH_SIZE = 32
-        GRAD_ACCUM_STEPS = 2
-    else:
-        BATCH_SIZE = 64
-        GRAD_ACCUM_STEPS = 1
-    print(f"Batch config: avg_seq_len={avg_seq_len:.0f}, batch_size={BATCH_SIZE}, grad_accum={GRAD_ACCUM_STEPS}", flush=True)
-    optimizer.zero_grad(set_to_none=True)
-
-    converged = False
-    best_recall = 0.0
-    best_epoch = 0
-
     # Pre-convert training data to tensors on device (avoids repeated torch.tensor() in hot loop)
     training_tensors = []
     for tokens, mask in training_data:
@@ -980,12 +1028,45 @@ def finetune(model, tokenizer, training_data, time_budget=None,
     # Sort by length for more efficient batching (similar lengths → less padding waste)
     training_tensors.sort(key=lambda x: x[0].shape[0])
 
-    print(f"Starting training: {len(training_tensors)} tensors, batch={BATCH_SIZE}, max_epochs={max_epochs}", flush=True)
+    avg_seq_len = sum(t.shape[0] for t, _ in training_tensors) / max(len(training_tensors), 1)
+
+    # Adaptive batch sizing: compute max_batch_tokens (batch_size * max_seq_len) budget.
+    # Start aggressive, OOM handler reduces it. This lets short-sequence batches use
+    # much larger batch sizes than long-sequence batches, maximizing GPU utilization.
+    # Initial budget: ~32K tokens per batch for H100 with gradient checkpointing.
+    max_batch_tokens = 32768
+    GRAD_ACCUM_STEPS = 1  # with adaptive sizing, grad accum is less needed
+
+    print(f"Batch config: avg_seq_len={avg_seq_len:.0f}, adaptive max_batch_tokens={max_batch_tokens}, "
+          f"grad_accum={GRAD_ACCUM_STEPS}", flush=True)
+    optimizer.zero_grad(set_to_none=True)
+
+    converged = False
+    best_recall = 0.0
+    best_epoch = 0
+
+    # Track total tokens processed for FLOPS calculation
+    total_tokens_processed = 0
+    total_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+
+    # Start GPU power monitoring
+    gpu_monitor = GPUMonitor(interval_ms=1000)
+    gpu_monitor.start()
+
+    print(f"Starting training: {len(training_tensors)} tensors, adaptive batch, max_epochs={max_epochs}", flush=True)
 
     while True:
         epoch += 1
-        indices = list(range(len(training_tensors)))
-        random.shuffle(indices)
+
+        # Bucket-shuffle: group by similar length, shuffle within buckets.
+        # This preserves padding efficiency while avoiding correlated mini-batches.
+        BUCKET_SIZE = 256
+        buckets = [list(range(b, min(b + BUCKET_SIZE, len(training_tensors))))
+                   for b in range(0, len(training_tensors), BUCKET_SIZE)]
+        for bucket in buckets:
+            random.shuffle(bucket)
+        random.shuffle(buckets)
+        indices = [idx for bucket in buckets for idx in bucket]
 
         epoch_loss = 0.0
         epoch_steps = 0
@@ -995,6 +1076,10 @@ def finetune(model, tokenizer, training_data, time_budget=None,
                 elapsed = time.time() - t0
                 if elapsed >= time_budget:
                     break
+
+            # Adaptive batch: peek at first item's length, compute batch size
+            first_len = training_tensors[indices[i]][0].shape[0]
+            BATCH_SIZE = max(1, min(len(indices) - i, max_batch_tokens // max(first_len, 1)))
 
             batch_tokens = []
             batch_masks = []
@@ -1019,28 +1104,33 @@ def finetune(model, tokenizer, training_data, time_budget=None,
                 padded_mask[b, :seq_len] = m_tensor[1:]
 
             try:
-                outputs = model(input_ids=padded_input)
-                logits = outputs.logits
-                per_token_loss = F.cross_entropy(
-                    logits.view(-1, logits.size(-1)), padded_target.view(-1), reduction='none'
-                )
-                loss = (per_token_loss * padded_mask.view(-1)).sum() / padded_mask.sum().clamp(min=1)
+                batch_tokens_count = padded_mask.sum().item()
+                total_tokens_processed += int(batch_tokens_count)
 
-                # Add EWC penalty to protect previously learned knowledge
-                if ewc_fisher is not None and ewc_old_params is not None:
-                    ewc_loss = ewc_penalty(model, ewc_fisher, ewc_old_params)
-                    loss = loss + (ewc_lambda / 2) * ewc_loss
+                with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                    outputs = model(input_ids=padded_input)
+                    logits = outputs.logits
+                    per_token_loss = F.cross_entropy(
+                        logits.view(-1, logits.size(-1)), padded_target.view(-1), reduction='none'
+                    )
+                    loss = (per_token_loss * padded_mask.view(-1)).sum() / padded_mask.sum().clamp(min=1)
 
-                loss = loss / GRAD_ACCUM_STEPS
+                    # Add EWC penalty to protect previously learned knowledge
+                    if ewc_fisher is not None and ewc_old_params is not None:
+                        ewc_loss = ewc_penalty(model, ewc_fisher, ewc_old_params)
+                        loss = loss + (ewc_lambda / 2) * ewc_loss
+
+                    loss = loss / GRAD_ACCUM_STEPS
 
                 loss.backward()
             except torch.cuda.OutOfMemoryError:
-                print(f"OOM at batch_size={len(batch_tokens)}, seq_len={max_len}. "
-                      f"Halving batch size.", flush=True)
+                print(f"OOM at batch_size={len(batch_tokens)}, seq_len={max_len}, "
+                      f"max_batch_tokens={max_batch_tokens}. Reducing budget.", flush=True)
                 torch.cuda.empty_cache()
                 optimizer.zero_grad(set_to_none=True)
-                BATCH_SIZE = max(1, BATCH_SIZE // 2)
-                GRAD_ACCUM_STEPS = GRAD_ACCUM_STEPS * 2
+                # Reduce the token budget so future batches are smaller
+                max_batch_tokens = max(256, int(max_batch_tokens * 0.6))
+                i -= BATCH_SIZE  # retry this batch with smaller size
                 continue
             step += 1
 
@@ -1186,6 +1276,38 @@ def finetune(model, tokenizer, training_data, time_budget=None,
     stop_reason = "converged" if converged else ("time" if time_budget else "max_epochs")
     print(f"Fine-tuning done: {step} steps, {epoch} epochs, avg_loss={avg_loss:.4f}, "
           f"time={elapsed:.1f}s, stopped={stop_reason}")
+
+    # --- Performance report ---
+    gpu_monitor.stop()
+    tokens_per_sec = total_tokens_processed / max(elapsed, 0.01)
+    # FLOPS estimate: ~6 * params * tokens for forward+backward (Kaplan scaling law estimate)
+    total_flops = 6 * total_params * total_tokens_processed
+    tflops_per_sec = total_flops / max(elapsed, 0.01) / 1e12
+
+    print(f"\n{'='*60}")
+    print(f"TRAINING PERFORMANCE REPORT")
+    print(f"{'='*60}")
+    print(f"  Total tokens processed: {total_tokens_processed:,}")
+    print(f"  Tokens/sec:            {tokens_per_sec:,.0f}")
+    print(f"  Total FLOPS:           {total_flops/1e15:.2f} PFLOPS")
+    print(f"  Throughput:            {tflops_per_sec:.1f} TFLOPS/sec")
+    print(f"  Trainable params:      {total_params/1e9:.2f}B")
+
+    gpu_summary = gpu_monitor.summary()
+    for gpu_id, stats in sorted(gpu_summary.items()):
+        print(f"  GPU {gpu_id}: avg_power={stats['avg_power_w']:.0f}W  "
+              f"max_power={stats['max_power_w']:.0f}W  "
+              f"avg_util={stats['avg_util_pct']:.0f}%  "
+              f"avg_mem={stats['avg_mem_mib']:.0f}MiB")
+        # H100 SXM peak: ~990 TFLOPS bf16 (with sparsity), ~495 without
+        # H100 PCIe peak: ~756 TFLOPS bf16 (with sparsity), ~378 without
+        peak_tflops = 990  # H100 SXM theoretical peak bf16 with sparsity
+        if tflops_per_sec > 0:
+            mfu = tflops_per_sec / peak_tflops * 100
+            print(f"  MFU (vs {peak_tflops} TFLOPS peak): {mfu:.1f}%")
+
+    print(f"{'='*60}\n")
+
     model.eval()
 
     # Disable gradient checkpointing for fast inference
