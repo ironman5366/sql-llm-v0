@@ -1,7 +1,10 @@
 """
 HTTP server wrapping the LLM database for DuckDB extension access.
 
-Start: CUDA_VISIBLE_DEVICES=0 uv run python llm_server.py
+Start: CUDA_VISIBLE_DEVICES=0,1 uv run python llm_server.py
+  GPU 0: vLLM inference engine (continuous batching)
+  GPU 1: Transformers model for training
+
 Endpoints mirror DuckDB catalog operations:
   GET  /tables             — SchemaCatalogEntry::Scan(TABLE_ENTRY)
   GET  /tables_and_schemas — Scan + LookupEntry for all tables
@@ -48,6 +51,13 @@ app = FastAPI(title="sql-llm server")
 db = None
 tokenizer_ref = None  # keep reference to tokenizer
 model_ref = None
+vllm_engine = None  # VLLMInference engine for batched inference
+
+# Inference mode: "vllm" uses the vLLM engine, "transformers" uses model.generate()
+INFERENCE_MODE = os.environ.get("INFERENCE_MODE", "vllm")
+# GPU assignments
+VLLM_GPU = int(os.environ.get("VLLM_GPU", "0"))
+TRAIN_GPU = int(os.environ.get("TRAIN_GPU", "1"))
 
 
 class ColumnDef(BaseModel):
@@ -99,41 +109,66 @@ class ScanResponse(BaseModel):
     rows: list[list]
 
 
+def _save_training_weights(model, tokenizer, path: str):
+    """Save model weights + tokenizer for vLLM reload after training.
+
+    Uses model.save_pretrained() to correctly handle MXFP4 quantized weights.
+    Expert weights stay in MXFP4 format; non-expert weights (attention, router,
+    embeddings) are saved as bf16. vLLM's MXFP4 loader handles this natively.
+    """
+    os.makedirs(path, exist_ok=True)
+    model.save_pretrained(path)
+    tokenizer.save_pretrained(path)
+    print(f"[server] Saved training weights to {path}", flush=True)
+
+
 @app.on_event("startup")
 def startup():
-    global db, tokenizer_ref, model_ref
+    global db, tokenizer_ref, model_ref, vllm_engine
 
     # Skip if already initialized (e.g. when method.py injects the LLMDatabase)
     if db is not None:
         print("Server initialized externally, skipping model loading.", flush=True)
         return
 
-    print("Loading base model (in-memory only, no disk checkpoint)...")
+    print(f"Inference mode: {INFERENCE_MODE}", flush=True)
 
     tokenizer = get_tokenizer()
-    model = load_model()
-    model.resize_token_embeddings(len(tokenizer))
-    model.eval()
 
-    # Warm up CUDA kernels + KV cache allocation with a dummy generation.
-    # First inference after loading is ~28s due to CUDA kernel compilation;
-    # subsequent inferences are ~0.5s. Pay this cost at startup, not on first query.
-    print("Warming up CUDA kernels...", flush=True)
-    t_warmup = time.time()
-    _ensure_special_token_ids(tokenizer)
-    dummy_ids = tokenizer.encode("<|query|>SELECT x FROM warmup WHERE id = 0<|/query|> <|result|>", return_tensors="pt")
-    dummy_ids = dummy_ids.to(model.get_input_embeddings().weight.device)
-    empty_id = _SPECIAL_TOKEN_IDS.get("<|empty|>")
-    result_end_id = _SPECIAL_TOKEN_IDS.get("<|/result|>")
-    with torch.inference_mode():
-        model.generate(
-            dummy_ids,
-            max_new_tokens=MAX_GEN_TOKENS * 8,
-            do_sample=False,
-            pad_token_id=tokenizer.pad_token_id,
-            eos_token_id=[empty_id, result_end_id],
-        )
-    print(f"CUDA warmup done in {time.time() - t_warmup:.1f}s", flush=True)
+    if INFERENCE_MODE == "vllm":
+        # Load vLLM engine on GPU 0 for inference
+        from vllm_inference import VLLMInference
+        vllm_engine = VLLMInference(gpu_id=VLLM_GPU)
+
+        # Load transformers model on GPU 1 for training
+        print(f"Loading training model on GPU {TRAIN_GPU}...")
+        model = load_model(device=f"cuda:{TRAIN_GPU}")
+
+        model.eval()
+    else:
+        # Legacy: single model for both inference and training
+        print("Loading base model (in-memory only, no disk checkpoint)...")
+        model = load_model()
+
+        model.eval()
+
+        # Warm up CUDA kernels
+        print("Warming up CUDA kernels...", flush=True)
+        t_warmup = time.time()
+        _ensure_special_token_ids(tokenizer)
+        dummy_ids = tokenizer.encode("<|query|>SELECT x FROM warmup WHERE id = 0<|/query|> <|result|>", return_tensors="pt")
+        dummy_ids = dummy_ids.to(model.get_input_embeddings().weight.device)
+        empty_id = _SPECIAL_TOKEN_IDS.get("<|empty|>")
+        result_end_id = _SPECIAL_TOKEN_IDS.get("<|/result|>")
+        with torch.inference_mode():
+            model.generate(
+                dummy_ids,
+                max_new_tokens=MAX_GEN_TOKENS * 8,
+                do_sample=False,
+                pad_token_id=tokenizer.pad_token_id,
+                eos_token_id=[empty_id, result_end_id],
+            )
+        print(f"CUDA warmup done in {time.time() - t_warmup:.1f}s", flush=True)
 
     # Default: convergence mode (train until data is memorized).
     # Set TRAIN_BUDGET env var to use fixed time budget instead (for experiments).
@@ -155,35 +190,47 @@ def health():
         "status": "ok",
         "pending_ddl": len(db.pending_ddl),
         "pending_inserts": len(db.pending_inserts),
+        "inference_mode": INFERENCE_MODE,
     }
 
 
 @app.post("/reset")
 def reset():
     """Reset to base model weights. All learned data is erased."""
-    global db, tokenizer_ref, model_ref
+    global db, tokenizer_ref, model_ref, vllm_engine
     print("[request] POST /reset — reloading base model...", flush=True)
     t0 = time.time()
 
     tokenizer = get_tokenizer()
-    model = load_model()
-    model.resize_token_embeddings(len(tokenizer))
-    model.eval()
 
-    # Warmup
-    _ensure_special_token_ids(tokenizer)
-    dummy_ids = tokenizer.encode("<|query|>SELECT x FROM warmup WHERE id = 0<|/query|> <|result|>", return_tensors="pt")
-    dummy_ids = dummy_ids.to(model.get_input_embeddings().weight.device)
-    empty_id = _SPECIAL_TOKEN_IDS.get("<|empty|>")
-    result_end_id = _SPECIAL_TOKEN_IDS.get("<|/result|>")
-    with torch.inference_mode():
-        model.generate(
-            dummy_ids,
-            max_new_tokens=MAX_GEN_TOKENS * 8,
-            do_sample=False,
-            pad_token_id=tokenizer.pad_token_id,
-            eos_token_id=[empty_id, result_end_id],
-        )
+    if INFERENCE_MODE == "vllm":
+        from vllm_inference import VLLMInference
+        from model import CHECKPOINT_PATH
+        # Reload vLLM from base checkpoint
+        vllm_engine.reload_weights(CHECKPOINT_PATH)
+        # Reload training model
+        model = load_model()
+
+        model.eval()
+    else:
+        model = load_model()
+
+        model.eval()
+
+        # Warmup
+        _ensure_special_token_ids(tokenizer)
+        dummy_ids = tokenizer.encode("<|query|>SELECT x FROM warmup WHERE id = 0<|/query|> <|result|>", return_tensors="pt")
+        dummy_ids = dummy_ids.to(model.get_input_embeddings().weight.device)
+        empty_id = _SPECIAL_TOKEN_IDS.get("<|empty|>")
+        result_end_id = _SPECIAL_TOKEN_IDS.get("<|/result|>")
+        with torch.inference_mode():
+            model.generate(
+                dummy_ids,
+                max_new_tokens=MAX_GEN_TOKENS * 8,
+                do_sample=False,
+                pad_token_id=tokenizer.pad_token_id,
+                eos_token_id=[empty_id, result_end_id],
+            )
 
     train_budget_str = os.environ.get("TRAIN_BUDGET")
     train_budget = int(train_budget_str) if train_budget_str else None
@@ -197,7 +244,7 @@ def reset():
 
 
 # ---------------------------------------------------------------------------
-# Read path — catalog operations backed by constrained LLM inference
+# Read path — catalog operations backed by LLM inference
 # ---------------------------------------------------------------------------
 
 @app.get("/tables")
@@ -205,7 +252,10 @@ def list_tables():
     """Catalog: SchemaCatalogEntry::Scan(TABLE_ENTRY) — list table names."""
     print("[request] GET /tables", flush=True)
     t0 = time.time()
-    tables = generate_table_list(db.model, db.tokenizer, log_file=db.llm_log)
+    if vllm_engine is not None:
+        tables = vllm_engine.generate_table_list(log_file=db.llm_log)
+    else:
+        tables = generate_table_list(db.model, db.tokenizer, log_file=db.llm_log)
     print(f"[request] GET /tables done in {time.time()-t0:.3f}s — {tables}", flush=True)
     return {"tables": tables}
 
@@ -215,7 +265,10 @@ def get_schema(table_name: str):
     """Catalog: SchemaCatalogEntry::LookupEntry — get column definitions."""
     print(f"[request] GET /schema/{table_name}", flush=True)
     t0 = time.time()
-    columns = generate_column_list(db.model, db.tokenizer, table_name, log_file=db.llm_log)
+    if vllm_engine is not None:
+        columns = vllm_engine.generate_column_list(table_name, log_file=db.llm_log)
+    else:
+        columns = generate_column_list(db.model, db.tokenizer, table_name, log_file=db.llm_log)
     print(f"[request] GET /schema/{table_name} done in {time.time()-t0:.3f}s — {len(columns)} columns", flush=True)
     return {"table": table_name, "columns": columns}
 
@@ -226,13 +279,19 @@ def lookup_table(table_name: str):
     print(f"[request] GET /lookup/{table_name}", flush=True)
     t0 = time.time()
 
-    tables = generate_table_list(db.model, db.tokenizer, log_file=db.llm_log)
+    if vllm_engine is not None:
+        tables = vllm_engine.generate_table_list(log_file=db.llm_log)
+    else:
+        tables = generate_table_list(db.model, db.tokenizer, log_file=db.llm_log)
     t_show = time.time()
     if table_name not in tables:
         print(f"[request] GET /lookup/{table_name}: not found ({time.time()-t0:.3f}s)", flush=True)
         return {"exists": False}
 
-    columns = generate_column_list(db.model, db.tokenizer, table_name, log_file=db.llm_log)
+    if vllm_engine is not None:
+        columns = vllm_engine.generate_column_list(table_name, log_file=db.llm_log)
+    else:
+        columns = generate_column_list(db.model, db.tokenizer, table_name, log_file=db.llm_log)
     print(f"[request] GET /lookup/{table_name} done in {time.time()-t0:.3f}s "
           f"(tables={t_show-t0:.3f}s, schema={time.time()-t_show:.3f}s)", flush=True)
     return {"exists": True, "table": table_name, "columns": columns}
@@ -244,13 +303,19 @@ def tables_and_schemas():
     print("[request] GET /tables_and_schemas", flush=True)
     t0 = time.time()
 
-    tables = generate_table_list(db.model, db.tokenizer, log_file=db.llm_log)
+    if vllm_engine is not None:
+        tables = vllm_engine.generate_table_list(log_file=db.llm_log)
+    else:
+        tables = generate_table_list(db.model, db.tokenizer, log_file=db.llm_log)
     print(f"[request]   tables: {tables} ({time.time()-t0:.3f}s)", flush=True)
 
     result = []
     for tbl_name in tables:
         t_desc = time.time()
-        columns = generate_column_list(db.model, db.tokenizer, tbl_name, log_file=db.llm_log)
+        if vllm_engine is not None:
+            columns = vllm_engine.generate_column_list(tbl_name, log_file=db.llm_log)
+        else:
+            columns = generate_column_list(db.model, db.tokenizer, tbl_name, log_file=db.llm_log)
         print(f"[request]   {tbl_name}: {len(columns)} columns ({time.time()-t_desc:.3f}s)", flush=True)
         result.append({"table": tbl_name, "columns": columns})
 
@@ -265,17 +330,22 @@ def structured_query(req: QueryRequest):
     print(f"[request] POST /query — {req.table} cols={req.columns}{filter_desc}", flush=True)
     t0 = time.time()
 
-    # Pass DuckDB's exact request to the model: same columns, same filters.
-    # The model handles column ordering and filtering via its trained patterns.
     col_names = req.columns if req.columns else []
     filters_for_model = [(f.column, f.op, f.value) for f in req.filters] if req.filters else None
 
-    rows = generate_rows(db.model, db.tokenizer, req.table, col_names,
-                         filters=filters_for_model, log_file=db.llm_log)
+    if vllm_engine is not None:
+        rows = vllm_engine.generate_rows(req.table, col_names,
+                                         filters=filters_for_model, log_file=db.llm_log)
+    else:
+        rows = generate_rows(db.model, db.tokenizer, req.table, col_names,
+                             filters=filters_for_model, log_file=db.llm_log)
 
     # If no specific columns requested, infer from schema
     if not col_names or col_names == ["*"]:
-        col_defs = generate_column_list(db.model, db.tokenizer, req.table, log_file=db.llm_log)
+        if vllm_engine is not None:
+            col_defs = vllm_engine.generate_column_list(req.table, log_file=db.llm_log)
+        else:
+            col_defs = generate_column_list(db.model, db.tokenizer, req.table, log_file=db.llm_log)
         col_names = [c["name"] for c in col_defs]
         if rows and len(col_names) != len(rows[0]):
             col_names = [f"col_{i}" for i in range(len(rows[0]))]
@@ -383,22 +453,29 @@ def commit():
         thread.join()
 
         if had_work_flag[0]:
-            # Post-training inference warmup.
-            yield json.dumps({"status": "warming_up"}) + "\n"
-            _ensure_special_token_ids(db.tokenizer)
-            t_warmup = time.time()
-            dummy_ids = db.tokenizer.encode("<|query|>SELECT x FROM warmup WHERE id = 0<|/query|> <|result|>",
-                                             return_tensors="pt")
-            dummy_ids = dummy_ids.to(db.model.get_input_embeddings().weight.device)
-            with torch.inference_mode():
-                db.model.generate(
-                    dummy_ids,
-                    max_new_tokens=MAX_GEN_TOKENS * 8,
-                    do_sample=False,
-                    pad_token_id=db.tokenizer.pad_token_id,
-                    eos_token_id=[_SPECIAL_TOKEN_IDS.get("<|empty|>"), _SPECIAL_TOKEN_IDS.get("<|/result|>")],
-                )
-            print(f"[timing] post-commit warmup: {time.time() - t_warmup:.1f}s", flush=True)
+            if vllm_engine is not None:
+                # Save fine-tuned weights and reload vLLM engine
+                yield json.dumps({"status": "reloading_vllm"}) + "\n"
+                weights_path = os.path.join(os.path.dirname(__file__), "checkpoints", "finetuned")
+                _save_training_weights(db.model, db.tokenizer, weights_path)
+                vllm_engine.reload_weights(weights_path)
+            else:
+                # Legacy: post-training inference warmup
+                yield json.dumps({"status": "warming_up"}) + "\n"
+                _ensure_special_token_ids(db.tokenizer)
+                t_warmup = time.time()
+                dummy_ids = db.tokenizer.encode("<|query|>SELECT x FROM warmup WHERE id = 0<|/query|> <|result|>",
+                                                 return_tensors="pt")
+                dummy_ids = dummy_ids.to(db.model.get_input_embeddings().weight.device)
+                with torch.inference_mode():
+                    db.model.generate(
+                        dummy_ids,
+                        max_new_tokens=MAX_GEN_TOKENS * 8,
+                        do_sample=False,
+                        pad_token_id=db.tokenizer.pad_token_id,
+                        eos_token_id=[_SPECIAL_TOKEN_IDS.get("<|empty|>"), _SPECIAL_TOKEN_IDS.get("<|/result|>")],
+                    )
+                print(f"[timing] post-commit warmup: {time.time() - t_warmup:.1f}s", flush=True)
 
         yield json.dumps({"status": "done" if had_work_flag[0] else "nothing_to_commit", "pct": 100}) + "\n"
 
@@ -418,5 +495,10 @@ if __name__ == "__main__":
     import uvicorn
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--inference-mode", choices=["vllm", "transformers"],
+                        default=os.environ.get("INFERENCE_MODE", "vllm"))
     args = parser.parse_args()
+    # Set env var so startup() picks it up
+    os.environ["INFERENCE_MODE"] = args.inference_mode
+    INFERENCE_MODE = args.inference_mode
     uvicorn.run(app, host="0.0.0.0", port=args.port)
