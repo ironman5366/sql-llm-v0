@@ -11,6 +11,7 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 CHECKPOINT_PATH = os.path.join(os.path.dirname(__file__), "checkpoints", "gpt-oss-20b")
+ATTN_IMPLEMENTATION = os.environ.get("ATTN_IMPLEMENTATION", "flash_attention_2")
 
 
 def load_model(device="cuda"):
@@ -27,7 +28,7 @@ def load_model(device="cuda"):
         CHECKPOINT_PATH,
         dtype=torch.bfloat16,
         device_map=device,
-        attn_implementation="flash_attention_2",
+        attn_implementation=ATTN_IMPLEMENTATION,
     )
     return model
 

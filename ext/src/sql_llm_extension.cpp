@@ -119,7 +119,7 @@ static std::string HttpPost(const std::string &url, const std::string &json_body
 	curl_easy_setopt(curl, CURLOPT_POSTFIELDS, json_body.c_str());
 	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteCallback);
 	curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
-	curl_easy_setopt(curl, CURLOPT_TIMEOUT, 3600L);  // 1 hour for training
+	curl_easy_setopt(curl, CURLOPT_TIMEOUT, 86400L);  // 24 hours for training
 	CURLcode res = curl_easy_perform(curl);
 	curl_slist_free_all(headers);
 	curl_easy_cleanup(curl);

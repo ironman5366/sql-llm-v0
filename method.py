@@ -79,6 +79,12 @@ MAX_GEN_TOKENS = 32  # max tokens to generate for a query (answers are short)
 VALIDATION_INTERVAL = 3  # check validation recall every N epochs (inference is expensive)
 MAX_EPOCHS_DEFAULT = int(os.environ.get("MAX_EPOCHS", "40"))  # safety cap; override via MAX_EPOCHS env var
 MAX_TRAIN_TIME = 600  # 10 min hard cap on training time per commit
+ENABLE_GRADIENT_CHECKPOINTING = os.environ.get("ENABLE_GRADIENT_CHECKPOINTING", "1") != "0"
+ENABLE_SEQUENCE_PACKING = os.environ.get("ENABLE_SEQUENCE_PACKING", "1") != "0"
+PACKED_SEQ_TARGET = int(os.environ.get("PACKED_SEQ_TARGET", str(MAX_SEQ_LEN)))
+MODEL_ACTIVE_PARAMS_BILLIONS = float(os.environ.get("MODEL_ACTIVE_PARAMS_BILLIONS", "3.6"))
+ENABLE_TORCH_COMPILE = os.environ.get("ENABLE_TORCH_COMPILE", "0") != "0"
+TORCH_COMPILE_MODE = os.environ.get("TORCH_COMPILE_MODE", "max-autotune-no-cudagraphs")
 
 # ---------------------------------------------------------------------------
 # Cached special token IDs (populated on first use)
@@ -177,10 +183,12 @@ def setup_training(model, tokenizer):
         for param in model.parameters():
             param.requires_grad = True
 
-        # Enable gradient checkpointing to reduce activation memory (~60% savings)
-        if hasattr(model, 'gradient_checkpointing_enable'):
+        # Enable gradient checkpointing when memory pressure requires it.
+        if ENABLE_GRADIENT_CHECKPOINTING and hasattr(model, 'gradient_checkpointing_enable'):
             model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
             print("Gradient checkpointing enabled")
+        else:
+            print("Gradient checkpointing disabled")
 
         # Optionally freeze early transformer layers (keeps embeddings trainable)
         if FREEZE_LAYERS > 0:
@@ -246,6 +254,58 @@ def _format_row(columns, row):
         parts.append(f"<|col|>{val_str}<|/col|>")
     parts.append("<|/row|>")
     return "".join(parts)
+
+
+def _pack_training_examples(training_examples, tokenizer, target_len=None):
+    """Greedily pack short examples into longer sequences.
+
+    Each packed sequence is a concatenation of multiple examples separated by EOS.
+    Separator tokens are masked out of the loss so packing only changes throughput,
+    not which tokens contribute to the objective.
+    """
+    if not training_examples:
+        return training_examples
+
+    eos_id = tokenizer.eos_token_id
+    if eos_id is None:
+        return training_examples
+
+    target_len = target_len or PACKED_SEQ_TARGET
+    if target_len <= 0:
+        return training_examples
+
+    # Greedy packing works well here because most samples are very short.
+    # Sort longest-first so we avoid leaving large outliers stranded.
+    examples = sorted(training_examples, key=lambda item: len(item[0]), reverse=True)
+    packed = []
+    current_tokens = []
+    current_mask = []
+
+    def flush():
+        nonlocal current_tokens, current_mask
+        if len(current_tokens) >= 2:
+            packed.append((current_tokens, current_mask))
+        current_tokens = []
+        current_mask = []
+
+    for tokens, mask in examples:
+        if len(tokens) < 2:
+            continue
+
+        extra_sep = 1 if current_tokens else 0
+        next_len = len(current_tokens) + extra_sep + len(tokens)
+        if current_tokens and next_len > target_len:
+            flush()
+
+        if current_tokens:
+            current_tokens.append(eos_id)
+            current_mask.append(0)
+
+        current_tokens.extend(tokens)
+        current_mask.extend(mask)
+
+    flush()
+    return packed
 
 
 
@@ -602,6 +662,8 @@ def format_training_data(tables, tokenizer):
                 if len(q_tok) + len(a_tok) <= MAX_SEQ_LEN:
                     data.append((q_tok + a_tok, [0] * len(q_tok) + [1] * len(a_tok)))
 
+    raw_items = len(data)
+
     # No cap on training examples — the model should see everything.
     # Repeat small datasets so the model sees each example multiple times.
     repeat = REPEAT_FACTOR if len(data) < 3000 else 1
@@ -610,6 +672,16 @@ def format_training_data(tables, tokenizer):
         print(f"Formatted {len(data)} training items ({len(data)//repeat} unique x {repeat})")
     else:
         print(f"Formatted {len(data)} training items")
+
+    if ENABLE_SEQUENCE_PACKING:
+        packed_before = len(data)
+        data = _pack_training_examples(data, tokenizer)
+        avg_packed_len = sum(len(tokens) for tokens, _ in data) / max(len(data), 1)
+        print(
+            f"Packed training items: {packed_before} -> {len(data)} "
+            f"(raw_unique={raw_items}, avg_len={avg_packed_len:.1f}, target={PACKED_SEQ_TARGET})",
+            flush=True,
+        )
     return data
 
 # ---------------------------------------------------------------------------
@@ -1037,7 +1109,7 @@ def finetune(model, tokenizer, training_data, time_budget=None,
              validation_queries=None, max_epochs=None, target_recall=1.0,
              progress_callback=None,
              ewc_fisher=None, ewc_old_params=None, ewc_lambda=EWC_LAMBDA,
-             accelerator=None):
+             accelerator=None, return_stats=False):
     """Fine-tune the model on training data.
 
     Two modes:
@@ -1056,6 +1128,12 @@ def finetune(model, tokenizer, training_data, time_budget=None,
         max_epochs = MAX_EPOCHS_DEFAULT
 
     model = setup_training(model, tokenizer)
+    if ENABLE_TORCH_COMPILE:
+        try:
+            model = torch.compile(model, mode=TORCH_COMPILE_MODE, fullgraph=False)
+            print(f"torch.compile enabled (mode={TORCH_COMPILE_MODE})", flush=True)
+        except Exception as e:
+            print(f"torch.compile unavailable: {e}", flush=True)
     trainable_params = [p for p in model.parameters() if p.requires_grad]
     if not trainable_params:
         print("WARNING: no trainable parameters! Skipping training.", flush=True)
@@ -1117,6 +1195,7 @@ def finetune(model, tokenizer, training_data, time_budget=None,
         training_tensors = training_tensors[rank::world_size]
 
     avg_seq_len = sum(t.shape[0] for t, _ in training_tensors) / max(len(training_tensors), 1)
+    max_seq_len = max((t.shape[0] for t, _ in training_tensors), default=0)
 
     # Adaptive batch sizing: compute max_batch_tokens (batch_size * max_seq_len) budget.
     # Start aggressive, OOM handler reduces it. This lets short-sequence batches use
@@ -1138,6 +1217,13 @@ def finetune(model, tokenizer, training_data, time_budget=None,
     # Track total tokens processed for FLOPS calculation
     total_tokens_processed = 0
     total_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    active_params = int(MODEL_ACTIVE_PARAMS_BILLIONS * 1e9)
+    total_padded_tokens = 0
+    total_active_tokens = 0
+    total_examples_seen = 0
+    total_batch_size = 0
+    max_batch_size_seen = 0
+    min_batch_size_seen = None
 
     # Start GPU power monitoring
     gpu_monitor = GPUMonitor(interval_ms=1000)
@@ -1145,6 +1231,9 @@ def finetune(model, tokenizer, training_data, time_budget=None,
 
     if is_main:
         print(f"Starting training: {len(training_tensors)} tensors, adaptive batch, max_epochs={max_epochs}", flush=True)
+
+    oom_retries = 0
+    initial_max_batch_tokens = max_batch_tokens
 
     while True:
         epoch += 1
@@ -1168,14 +1257,21 @@ def finetune(model, tokenizer, training_data, time_budget=None,
                 if elapsed >= time_budget:
                     break
 
-            # Adaptive batch: peek at first item's length, compute batch size
-            first_len = training_tensors[indices[i]][0].shape[0]
-            BATCH_SIZE = max(1, min(len(indices) - i, max_batch_tokens // max(first_len, 1)))
-
+            # Build a token-budgeted batch using the true max sequence length seen so far.
+            # This avoids the prior "size from first item" heuristic, which could select
+            # a large batch on a short example and then OOM when longer examples followed.
             batch = []
-            for j in range(i, min(i + BATCH_SIZE, len(indices))):
-                batch.append(training_tensors[indices[j]])
-            i += BATCH_SIZE
+            batch_max_len = 0
+            while i < len(indices):
+                candidate = training_tensors[indices[i]]
+                candidate_len = candidate[0].shape[0]
+                next_max_len = max(batch_max_len, candidate_len)
+                next_batch_size = len(batch) + 1
+                if batch and next_batch_size * next_max_len > max_batch_tokens:
+                    break
+                batch.append(candidate)
+                batch_max_len = next_max_len
+                i += 1
 
             if not batch:
                 continue
@@ -1184,7 +1280,15 @@ def finetune(model, tokenizer, training_data, time_budget=None,
 
             try:
                 batch_tokens_count = padded_mask.sum().item()
+                padded_tokens_count = padded_mask.numel()
                 total_tokens_processed += int(batch_tokens_count)
+                total_active_tokens += int(batch_tokens_count)
+                total_padded_tokens += int(padded_tokens_count)
+                batch_size = len(batch)
+                total_examples_seen += batch_size
+                total_batch_size += batch_size
+                max_batch_size_seen = max(max_batch_size_seen, batch_size)
+                min_batch_size_seen = batch_size if min_batch_size_seen is None else min(min_batch_size_seen, batch_size)
 
                 with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
                     outputs = model(input_ids=padded_input)
@@ -1206,6 +1310,7 @@ def finetune(model, tokenizer, training_data, time_budget=None,
                 if is_main:
                     print(f"OOM at batch_size={len(batch)}, "
                           f"max_batch_tokens={max_batch_tokens}. Reducing budget.", flush=True)
+                oom_retries += 1
                 torch.cuda.empty_cache()
                 optimizer.zero_grad(set_to_none=True)
                 # Reduce the token budget so future batches are smaller
@@ -1215,7 +1320,7 @@ def finetune(model, tokenizer, training_data, time_budget=None,
                     sync_val = torch.tensor([max_batch_tokens], device=device)
                     torch.distributed.all_reduce(sync_val, op=torch.distributed.ReduceOp.MIN)
                     max_batch_tokens = int(sync_val.item())
-                i -= BATCH_SIZE  # retry this batch with smaller size
+                i -= len(batch)  # retry this batch with smaller size
                 continue
             step += 1
 
@@ -1381,6 +1486,36 @@ def finetune(model, tokenizer, training_data, time_budget=None,
     # FLOPS estimate: ~6 * params * tokens for forward+backward (Kaplan scaling law estimate)
     total_flops = 6 * total_params * total_tokens_processed
     tflops_per_sec = total_flops / max(elapsed, 0.01) / 1e12
+    active_param_total_flops = 6 * active_params * total_tokens_processed
+    active_param_tflops_per_sec = active_param_total_flops / max(elapsed, 0.01) / 1e12
+    pad_efficiency = (total_active_tokens / max(total_padded_tokens, 1)) if total_padded_tokens > 0 else 0.0
+    avg_batch_size = total_batch_size / max(step, 1)
+
+    training_stats = {
+        "elapsed_s": round(elapsed, 3),
+        "stop_reason": stop_reason,
+        "steps": step,
+        "epochs_completed": epoch,
+        "avg_loss": round(avg_loss, 6),
+        "total_tokens_processed": int(total_tokens_processed),
+        "tokens_per_sec": round(tokens_per_sec, 2),
+        "tflops_per_sec": round(tflops_per_sec, 2),
+        "mfu_pct": round((tflops_per_sec / 990) * 100, 2) if tflops_per_sec > 0 else 0.0,
+        "active_params_billion_est": round(active_params / 1e9, 2),
+        "active_param_tflops_per_sec_est": round(active_param_tflops_per_sec, 2),
+        "active_param_mfu_pct_est": round((active_param_tflops_per_sec / 990) * 100, 2)
+        if active_param_tflops_per_sec > 0 else 0.0,
+        "avg_seq_len": round(avg_seq_len, 2),
+        "max_seq_len": int(max_seq_len),
+        "total_padded_tokens": int(total_padded_tokens),
+        "padding_efficiency_pct": round(pad_efficiency * 100, 2),
+        "avg_batch_size": round(avg_batch_size, 2),
+        "min_batch_size": int(min_batch_size_seen or 0),
+        "max_batch_size": int(max_batch_size_seen),
+        "max_batch_tokens_initial": int(initial_max_batch_tokens),
+        "max_batch_tokens_final": int(max_batch_tokens),
+        "oom_retries": int(oom_retries),
+    }
 
     if is_main:
         print(f"\n{'='*60}")
@@ -1391,6 +1526,11 @@ def finetune(model, tokenizer, training_data, time_budget=None,
         print(f"  Total FLOPS:           {total_flops/1e15:.2f} PFLOPS")
         print(f"  Throughput:            {tflops_per_sec:.1f} TFLOPS/sec")
         print(f"  Trainable params:      {total_params/1e9:.2f}B")
+        print(f"  Active params est:     {active_params/1e9:.2f}B")
+        print(f"  Active-param TFLOPS:   {active_param_tflops_per_sec:.1f} TFLOPS/sec")
+        print(f"  Padding efficiency:    {pad_efficiency*100:.1f}%")
+        print(f"  Avg batch size:        {avg_batch_size:.1f} "
+              f"(min={int(min_batch_size_seen or 0)}, max={max_batch_size_seen})")
 
         gpu_summary = gpu_monitor.summary()
         for gpu_id, stats in sorted(gpu_summary.items()):
@@ -1402,6 +1542,9 @@ def finetune(model, tokenizer, training_data, time_budget=None,
             if tflops_per_sec > 0:
                 mfu = tflops_per_sec / peak_tflops * 100
                 print(f"  MFU (vs {peak_tflops} TFLOPS peak): {mfu:.1f}%")
+            if active_param_tflops_per_sec > 0:
+                active_mfu = active_param_tflops_per_sec / peak_tflops * 100
+                print(f"  Active-param MFU est:  {active_mfu:.1f}%")
 
         print(f"{'='*60}\n")
 
@@ -1431,6 +1574,8 @@ def finetune(model, tokenizer, training_data, time_budget=None,
     # Model weights are kept in-memory only. No disk persistence during experiments.
     # Call save_checkpoint() explicitly when you want to persist.
 
+    if return_stats:
+        return model, training_stats
     return model
 
 # ---------------------------------------------------------------------------

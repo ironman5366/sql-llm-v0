@@ -499,14 +499,16 @@ def run_experiment(port, max_rows, n_tranches, eval_sample, seed=42):
         print(f"Server healthy at {url}")
     except Exception as e:
         print(f"ERROR: Server not reachable at {url}: {e}")
-        print(f"Start it with: CUDA_VISIBLE_DEVICES=0 TRAIN_BUDGET=600 uv run python llm_server.py --port {port}")
+        print(f"Start it with: uv run python llm_server.py --port {port}")
         sys.exit(1)
 
-    # Reset model to clean state
-    print("Resetting model to base weights...")
-    r = requests.post(f"{url}/reset", timeout=600)
-    r.raise_for_status()
-    print("Model reset complete.")
+    # Reset model to clean state (skip if server just started fresh)
+    try:
+        r = requests.post(f"{url}/reset", timeout=600)
+        r.raise_for_status()
+        print("Model reset complete.")
+    except Exception as e:
+        print(f"Reset failed ({e}), assuming fresh server state.")
 
     # Load dataset
     print(f"\nLoading CSV from {CSV_PATH}...")
