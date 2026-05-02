@@ -39,6 +39,11 @@ DATASETS = {
         "table": "ds_jobs",
         "pk": "id",
     },
+    "currency": {
+        "file": "Currency_Exchange_Rates_20_Pairs.csv",
+        "table": "currency_rates",
+        "pk": "id",
+    },
 }
 
 

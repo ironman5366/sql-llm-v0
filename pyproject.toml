@@ -3,14 +3,14 @@ name = "sql-llm"
 version = "0.1.0"
 description = "LLM as a SQL database — INSERT via fine-tuning, SELECT via inference"
 readme = "README.md"
-requires-python = ">=3.12"
+requires-python = ">=3.12,<3.14"
 dependencies = [
     "kaggle>=2.0.0",
     "torch>=2.7.0",
     "safetensors>=0.5.3",
     "tiktoken>=0.9.0",
     "python-dotenv>=1.0.0",
-    "numpy>=2.4.3",
+    "numpy>=1.24",
     "tqdm>=4.60.0",
     "transformers>=4.55.0",
     "peft>=0.15.0",
@@ -22,6 +22,7 @@ dependencies = [
     "fastapi>=0.135.3",
     "uvicorn>=0.42.0",
     "duckdb==1.4.3",
+    "vllm>=0.12",
 ]
 
 [tool.uv.sources]

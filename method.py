@@ -10,12 +10,15 @@ import os
 os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
 
 import random
+import subprocess
 import threading
 import time
 from enum import Enum
 
 import torch
 import torch.nn.functional as F
+import bitsandbytes as bnb
+from accelerate import Accelerator, DistributedDataParallelKwargs
 from peft import LoraConfig, get_peft_model
 from safetensors.torch import save_file as safetensors_save_file
 from tqdm import tqdm
@@ -34,6 +37,7 @@ from prepare import (
     TIME_BUDGET,
     CHECKPOINT_PATH,
 )
+
 
 # ---------------------------------------------------------------------------
 # Tokenizer (agents can modify — add special tokens, change encoding, etc.)
@@ -73,8 +77,14 @@ MAX_SEQ_LEN = 1024  # wider tables need longer sequences
 TRAIN_TIME_FRACTION = 1.0  # full 10 min for training; eval doesn't count against budget
 MAX_GEN_TOKENS = 32  # max tokens to generate for a query (answers are short)
 VALIDATION_INTERVAL = 3  # check validation recall every N epochs (inference is expensive)
-MAX_EPOCHS_DEFAULT = 40  # safety cap, must complete within CURL 1200s timeout
+MAX_EPOCHS_DEFAULT = int(os.environ.get("MAX_EPOCHS", "40"))  # safety cap; override via MAX_EPOCHS env var
 MAX_TRAIN_TIME = 600  # 10 min hard cap on training time per commit
+ENABLE_GRADIENT_CHECKPOINTING = os.environ.get("ENABLE_GRADIENT_CHECKPOINTING", "1") != "0"
+ENABLE_SEQUENCE_PACKING = os.environ.get("ENABLE_SEQUENCE_PACKING", "1") != "0"
+PACKED_SEQ_TARGET = int(os.environ.get("PACKED_SEQ_TARGET", str(MAX_SEQ_LEN)))
+MODEL_ACTIVE_PARAMS_BILLIONS = float(os.environ.get("MODEL_ACTIVE_PARAMS_BILLIONS", "3.6"))
+ENABLE_TORCH_COMPILE = os.environ.get("ENABLE_TORCH_COMPILE", "0") != "0"
+TORCH_COMPILE_MODE = os.environ.get("TORCH_COMPILE_MODE", "max-autotune-no-cudagraphs")
 
 # ---------------------------------------------------------------------------
 # Cached special token IDs (populated on first use)
@@ -92,22 +102,93 @@ def _ensure_special_token_ids(tokenizer):
                 _SPECIAL_TOKEN_IDS[tok] = ids[0]
 
 # ---------------------------------------------------------------------------
+# GPU monitoring for training performance analysis
+# ---------------------------------------------------------------------------
+
+class GPUMonitor:
+    """Background GPU power/utilization sampler using nvidia-smi."""
+
+    def __init__(self, interval_ms=500):
+        self.samples = []
+        self._proc = None
+        self.interval_ms = interval_ms
+
+    def start(self):
+        cmd = [
+            "nvidia-smi",
+            "--query-gpu=index,power.draw,utilization.gpu,memory.used",
+            "--format=csv,noheader,nounits",
+            f"-lms", str(self.interval_ms),
+        ]
+        try:
+            self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        except FileNotFoundError:
+            self._proc = None
+
+    def stop(self):
+        if self._proc is None:
+            return
+        self._proc.terminate()
+        try:
+            out, _ = self._proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            self._proc.kill()
+            out, _ = self._proc.communicate()
+        for line in out.strip().split("\n"):
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) == 4:
+                try:
+                    self.samples.append({
+                        "gpu": int(parts[0]),
+                        "power_w": float(parts[1]),
+                        "util_pct": float(parts[2]),
+                        "mem_mib": float(parts[3]),
+                    })
+                except ValueError:
+                    pass
+
+    def summary(self):
+        if not self.samples:
+            return {}
+        gpus = sorted(set(s["gpu"] for s in self.samples))
+        result = {}
+        for g in gpus:
+            gs = [s for s in self.samples if s["gpu"] == g]
+            avg_power = sum(s["power_w"] for s in gs) / len(gs)
+            max_power = max(s["power_w"] for s in gs)
+            avg_util = sum(s["util_pct"] for s in gs) / len(gs)
+            avg_mem = sum(s["mem_mib"] for s in gs) / len(gs)
+            result[g] = {
+                "avg_power_w": round(avg_power, 1),
+                "max_power_w": round(max_power, 1),
+                "avg_util_pct": round(avg_util, 1),
+                "avg_mem_mib": round(avg_mem, 0),
+                "samples": len(gs),
+            }
+        return result
+
+
+# ---------------------------------------------------------------------------
 # LoRA setup via PEFT
 # ---------------------------------------------------------------------------
 
 def setup_training(model, tokenizer):
     """Set up model for training — either full finetune or LoRA."""
-    model.resize_token_embeddings(len(tokenizer))
+    # No resize_token_embeddings needed: the base model has 201088 embedding slots
+    # and all special token IDs (up to 200034) fit within that. Resizing would
+    # SHRINK the embedding and break vLLM weight compatibility.
 
     if FULL_FINETUNE:
         # Unfreeze all parameters first
         for param in model.parameters():
             param.requires_grad = True
 
-        # Enable gradient checkpointing to reduce activation memory (~60% savings)
-        if hasattr(model, 'gradient_checkpointing_enable'):
+        # Enable gradient checkpointing when memory pressure requires it.
+        if ENABLE_GRADIENT_CHECKPOINTING and hasattr(model, 'gradient_checkpointing_enable'):
             model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
             print("Gradient checkpointing enabled")
+        else:
+            print("Gradient checkpointing disabled")
 
         # Optionally freeze early transformer layers (keeps embeddings trainable)
         if FREEZE_LAYERS > 0:
@@ -130,6 +211,15 @@ def setup_training(model, tokenizer):
         else:
             n_trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
             print(f"Full finetune: {n_trainable/1e6:.1f}M trainable parameters")
+
+        # Enable TF32 for float32 matmuls (~3x speedup on H100/A100)
+        torch.set_float32_matmul_precision("high")
+
+        # Enable bf16 reduced-precision reductions for faster matmul on H100
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = True
+        # Auto-tune kernel selection
+        torch.backends.cudnn.benchmark = True
+
         return model
     else:
         config = LoraConfig(
@@ -166,6 +256,81 @@ def _format_row(columns, row):
     return "".join(parts)
 
 
+def _pack_training_examples(training_examples, tokenizer, target_len=None):
+    """Greedily pack short examples into longer sequences.
+
+    Each packed sequence is a concatenation of multiple examples separated by EOS.
+    Separator tokens are masked out of the loss so packing only changes throughput,
+    not which tokens contribute to the objective.
+    """
+    if not training_examples:
+        return training_examples
+
+    eos_id = tokenizer.eos_token_id
+    if eos_id is None:
+        return training_examples
+
+    target_len = target_len or PACKED_SEQ_TARGET
+    if target_len <= 0:
+        return training_examples
+
+    # Greedy packing works well here because most samples are very short.
+    # Sort longest-first so we avoid leaving large outliers stranded.
+    examples = sorted(training_examples, key=lambda item: len(item[0]), reverse=True)
+    packed = []
+    current_tokens = []
+    current_mask = []
+
+    def flush():
+        nonlocal current_tokens, current_mask
+        if len(current_tokens) >= 2:
+            packed.append((current_tokens, current_mask))
+        current_tokens = []
+        current_mask = []
+
+    for tokens, mask in examples:
+        if len(tokens) < 2:
+            continue
+
+        extra_sep = 1 if current_tokens else 0
+        next_len = len(current_tokens) + extra_sep + len(tokens)
+        if current_tokens and next_len > target_len:
+            flush()
+
+        if current_tokens:
+            current_tokens.append(eos_id)
+            current_mask.append(0)
+
+        current_tokens.extend(tokens)
+        current_mask.extend(mask)
+
+    flush()
+    return packed
+
+
+
+def _build_pk_where(pk_cols, row):
+    """Build a WHERE clause from primary key columns (supports composite PKs).
+
+    Args:
+        pk_cols: list of Column objects that form the PK
+        row: dict of {col_name: value}
+
+    Returns:
+        WHERE clause string (without 'WHERE' keyword), or None if any PK value is NULL.
+    """
+    parts = []
+    for pk_col in pk_cols:
+        val = row.get(pk_col.name)
+        if val is None:
+            return None
+        if pk_col.dtype in ("INTEGER", "FLOAT", "BIGINT", "DOUBLE"):
+            parts.append(f"{pk_col.name} = {val}")
+        else:
+            escaped = str(val).replace("'", "''")
+            parts.append(f"{pk_col.name} = '{escaped}'")
+    return " AND ".join(parts) if parts else None
+
 
 def format_training_data(tables, tokenizer):
     """Format training data from Table objects.
@@ -177,6 +342,8 @@ def format_training_data(tables, tokenizer):
     4. SELECT * → full row in structured format
     5. Multi-row results for unfiltered queries
     6. Empty results for non-matching queries
+
+    For tables without a PK, uses multi-column composite WHERE clauses.
 
     Returns list of (tokens, loss_mask) tuples.
     """
@@ -211,10 +378,11 @@ def format_training_data(tables, tokenizer):
         pk_cols = [c for c in table.columns if c.primary_key]
         if not pk_cols:
             continue
-        pk_col = pk_cols[0]
 
         for row in rows:
-            pk_val = row.get(pk_col.name)
+            where = _build_pk_where(pk_cols, row)
+            if where is None:
+                continue
             for col in table.columns:
                 if col.primary_key:
                     continue
@@ -222,7 +390,7 @@ def format_training_data(tables, tokenizer):
                 if val is None:
                     continue
 
-                q_text = f"<|query|>SELECT {col.name} FROM {table.name} WHERE {pk_col.name} = {pk_val}<|/query|> <|result|>"
+                q_text = f"<|query|>SELECT {col.name} FROM {table.name} WHERE {where}<|/query|> <|result|>"
                 a_text = f"<|row|><|col|>{val}<|/col|><|/row|><|empty|><|/result|>"
                 q_tok = tokenizer.encode(q_text)
                 a_tok = tokenizer.encode(a_text)
@@ -237,14 +405,15 @@ def format_training_data(tables, tokenizer):
         pk_cols = [c for c in table.columns if c.primary_key]
         if not pk_cols:
             continue
-        pk_col = pk_cols[0]
 
         for row in rows:
-            pk_val = row.get(pk_col.name)
+            where = _build_pk_where(pk_cols, row)
+            if where is None:
+                continue
 
             # Table-definition order
             col_list = ", ".join(c.name for c in table.columns)
-            q_text = f"<|query|>SELECT {col_list} FROM {table.name} WHERE {pk_col.name} = {pk_val}<|/query|> <|result|>"
+            q_text = f"<|query|>SELECT {col_list} FROM {table.name} WHERE {where}<|/query|> <|result|>"
             a_text = _format_row(table.columns, row) + "<|empty|><|/result|>"
             q_tok = tokenizer.encode(q_text)
             a_tok = tokenizer.encode(a_text)
@@ -252,7 +421,7 @@ def format_training_data(tables, tokenizer):
                 data.append((q_tok + a_tok, [0] * len(q_tok) + [1] * len(a_tok)))
 
             # SELECT * with WHERE
-            q_text2 = f"<|query|>SELECT * FROM {table.name} WHERE {pk_col.name} = {pk_val}<|/query|> <|result|>"
+            q_text2 = f"<|query|>SELECT * FROM {table.name} WHERE {where}<|/query|> <|result|>"
             q_tok2 = tokenizer.encode(q_text2)
             a_tok2 = tokenizer.encode(a_text)  # same answer
             if len(q_tok2) + len(a_tok2) <= MAX_SEQ_LEN:
@@ -262,7 +431,7 @@ def format_training_data(tables, tokenizer):
             if len(table.columns) >= 2:
                 reversed_cols = list(reversed(table.columns))
                 rev_col_list = ", ".join(c.name for c in reversed_cols)
-                q_text3 = f"<|query|>SELECT {rev_col_list} FROM {table.name} WHERE {pk_col.name} = {pk_val}<|/query|> <|result|>"
+                q_text3 = f"<|query|>SELECT {rev_col_list} FROM {table.name} WHERE {where}<|/query|> <|result|>"
                 a_text3 = _format_row(reversed_cols, row) + "<|empty|><|/result|>"
                 q_tok3 = tokenizer.encode(q_text3)
                 a_tok3 = tokenizer.encode(a_text3)
@@ -274,11 +443,12 @@ def format_training_data(tables, tokenizer):
         pk_cols = [c for c in table.columns if c.primary_key]
         if not pk_cols:
             continue
-        pk_col = pk_cols[0]
 
         for row in rows:
-            pk_val = row.get(pk_col.name)
-            q_text = f"<|query|>SELECT * FROM {table.name} WHERE {pk_col.name} = {pk_val}<|/query|> <|result|>"
+            where = _build_pk_where(pk_cols, row)
+            if where is None:
+                continue
+            q_text = f"<|query|>SELECT * FROM {table.name} WHERE {where}<|/query|> <|result|>"
             a_text = _format_row(table.columns, row) + "<|empty|><|/result|>"
             q_tok = tokenizer.encode(q_text)
             a_tok = tokenizer.encode(a_text)
@@ -302,9 +472,23 @@ def format_training_data(tables, tokenizer):
     # --- 6. Empty result training ---
     for table, rows in all_tables:
         pk_cols = [c for c in table.columns if c.primary_key]
-        if not pk_cols:
-            continue
-        q_text = f"<|query|>SELECT * FROM {table.name} WHERE {pk_cols[0].name} = -999<|/query|> <|result|>"
+        if pk_cols:
+            # Use impossible PK values
+            fake_parts = []
+            for pk_col in pk_cols:
+                if pk_col.dtype in ("INTEGER", "FLOAT", "BIGINT", "DOUBLE"):
+                    fake_parts.append(f"{pk_col.name} = -999")
+                else:
+                    fake_parts.append(f"{pk_col.name} = '__nonexistent__'")
+            where = " AND ".join(fake_parts)
+        else:
+            # Use first column with an impossible value
+            c = table.columns[0]
+            if c.dtype in ("INTEGER", "FLOAT", "BIGINT", "DOUBLE"):
+                where = f"{c.name} = -999"
+            else:
+                where = f"{c.name} = '__nonexistent__'"
+        q_text = f"<|query|>SELECT * FROM {table.name} WHERE {where}<|/query|> <|result|>"
         a_text = "<|empty|><|/result|>"
         q_tok = tokenizer.encode(q_text)
         a_tok = tokenizer.encode(a_text)
@@ -409,11 +593,12 @@ def format_training_data(tables, tokenizer):
         pk_cols = [c for c in table.columns if c.primary_key]
         if not pk_cols or len(table.columns) < 3:
             continue
-        pk_col = pk_cols[0]
         non_pk = [c for c in table.columns if not c.primary_key]
 
         for row in rows:
-            pk_val = row.get(pk_col.name)
+            where = _build_pk_where(pk_cols, row)
+            if where is None:
+                continue
             # 2-column SELECT combinations (sample a few)
             for i in range(min(len(non_pk), 3)):
                 for j in range(i + 1, min(len(non_pk), 4)):
@@ -421,7 +606,7 @@ def format_training_data(tables, tokenizer):
                     v1, v2 = row.get(c1.name), row.get(c2.name)
                     if v1 is None or v2 is None:
                         continue
-                    q_text = f"<|query|>SELECT {c1.name}, {c2.name} FROM {table.name} WHERE {pk_col.name} = {pk_val}<|/query|> <|result|>"
+                    q_text = f"<|query|>SELECT {c1.name}, {c2.name} FROM {table.name} WHERE {where}<|/query|> <|result|>"
                     a_text = f"<|row|><|col|>{v1}<|/col|><|col|>{v2}<|/col|><|/row|><|empty|><|/result|>"
                     q_tok = tokenizer.encode(q_text)
                     a_tok = tokenizer.encode(a_text)
@@ -477,6 +662,8 @@ def format_training_data(tables, tokenizer):
                 if len(q_tok) + len(a_tok) <= MAX_SEQ_LEN:
                     data.append((q_tok + a_tok, [0] * len(q_tok) + [1] * len(a_tok)))
 
+    raw_items = len(data)
+
     # No cap on training examples — the model should see everything.
     # Repeat small datasets so the model sees each example multiple times.
     repeat = REPEAT_FACTOR if len(data) < 3000 else 1
@@ -485,6 +672,16 @@ def format_training_data(tables, tokenizer):
         print(f"Formatted {len(data)} training items ({len(data)//repeat} unique x {repeat})")
     else:
         print(f"Formatted {len(data)} training items")
+
+    if ENABLE_SEQUENCE_PACKING:
+        packed_before = len(data)
+        data = _pack_training_examples(data, tokenizer)
+        avg_packed_len = sum(len(tokens) for tokens, _ in data) / max(len(data), 1)
+        print(
+            f"Packed training items: {packed_before} -> {len(data)} "
+            f"(raw_unique={raw_items}, avg_len={avg_packed_len:.1f}, target={PACKED_SEQ_TARGET})",
+            flush=True,
+        )
     return data
 
 # ---------------------------------------------------------------------------
@@ -892,10 +1089,27 @@ def _values_match_in_output(raw_output: str, expected: str) -> bool:
     return False
 
 
+def _collate_training(batch):
+    """Pad a batch of (tokens, mask) to the same length and create input/target/mask tensors."""
+    max_len = max(t.shape[0] for t, _ in batch)
+    device = batch[0][0].device
+    bs = len(batch)
+    padded_input = torch.zeros(bs, max_len - 1, dtype=torch.long, device=device)
+    padded_target = torch.zeros(bs, max_len - 1, dtype=torch.long, device=device)
+    padded_mask = torch.zeros(bs, max_len - 1, dtype=torch.float, device=device)
+    for b, (t_tensor, m_tensor) in enumerate(batch):
+        seq_len = t_tensor.shape[0] - 1
+        padded_input[b, :seq_len] = t_tensor[:-1]
+        padded_target[b, :seq_len] = t_tensor[1:]
+        padded_mask[b, :seq_len] = m_tensor[1:]
+    return padded_input, padded_target, padded_mask
+
+
 def finetune(model, tokenizer, training_data, time_budget=None,
              validation_queries=None, max_epochs=None, target_recall=1.0,
              progress_callback=None,
-             ewc_fisher=None, ewc_old_params=None, ewc_lambda=EWC_LAMBDA):
+             ewc_fisher=None, ewc_old_params=None, ewc_lambda=EWC_LAMBDA,
+             accelerator=None, return_stats=False):
     """Fine-tune the model on training data.
 
     Two modes:
@@ -914,6 +1128,12 @@ def finetune(model, tokenizer, training_data, time_budget=None,
         max_epochs = MAX_EPOCHS_DEFAULT
 
     model = setup_training(model, tokenizer)
+    if ENABLE_TORCH_COMPILE:
+        try:
+            model = torch.compile(model, mode=TORCH_COMPILE_MODE, fullgraph=False)
+            print(f"torch.compile enabled (mode={TORCH_COMPILE_MODE})", flush=True)
+        except Exception as e:
+            print(f"torch.compile unavailable: {e}", flush=True)
     trainable_params = [p for p in model.parameters() if p.requires_grad]
     if not trainable_params:
         print("WARNING: no trainable parameters! Skipping training.", flush=True)
@@ -921,7 +1141,16 @@ def finetune(model, tokenizer, training_data, time_budget=None,
     print(f"Training setup: {len(trainable_params)} param groups, "
           f"{sum(p.numel() for p in trainable_params)/1e6:.1f}M params, "
           f"{len(training_data)} examples", flush=True)
-    optimizer = torch.optim.AdamW(trainable_params, lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY)
+    # 8-bit Adam: ~4x less optimizer memory than fp32 AdamW.
+    optimizer = bnb.optim.AdamW8bit(trainable_params, lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY)
+
+    # DDP via accelerate: wrap model + optimizer for multi-GPU data parallelism.
+    # Each GPU processes different data, gradients are allreduced.
+    is_distributed = accelerator is not None and accelerator.num_processes > 1
+    is_main = accelerator.is_main_process if is_distributed else True
+    if is_distributed:
+        model, optimizer = accelerator.prepare(model, optimizer)
+        print(f"[rank {accelerator.process_index}] DDP enabled, {accelerator.num_processes} processes")
 
     # Cosine LR schedule: decays to 10% of initial LR over max_epochs
     # This prevents late-epoch oscillation that destroys earlier learning
@@ -937,37 +1166,16 @@ def finetune(model, tokenizer, training_data, time_budget=None,
     total_loss = 0.0
     epoch = 0
 
-    # Progress bar: time-based if we have a budget, epoch-based otherwise
-    if time_budget:
-        pbar = tqdm(total=int(time_budget), unit="s", desc="Fine-tuning",
-                    bar_format="{l_bar}{bar}| {n:.0f}/{total}s [{elapsed}<{remaining}, {postfix}]")
+    # Progress bar: only on main process
+    if is_main:
+        if time_budget:
+            pbar = tqdm(total=int(time_budget), unit="s", desc="Fine-tuning",
+                        bar_format="{l_bar}{bar}| {n:.0f}/{total}s [{elapsed}<{remaining}, {postfix}]")
+        else:
+            pbar = tqdm(total=max_epochs, unit="ep", desc="Fine-tuning",
+                        bar_format="{l_bar}{bar}| {n}/{total} epochs [{elapsed}<{remaining}, {postfix}]")
     else:
-        pbar = tqdm(total=max_epochs, unit="ep", desc="Fine-tuning",
-                    bar_format="{l_bar}{bar}| {n}/{total} epochs [{elapsed}<{remaining}, {postfix}]")
-
-    # Dynamic batch sizing: scale down for long sequences (wide tables)
-    avg_seq_len = sum(len(t) for t, _ in training_data if len(t) >= 2) / max(len(training_data), 1)
-    if avg_seq_len > 300:
-        BATCH_SIZE = 4
-        GRAD_ACCUM_STEPS = 16
-    elif avg_seq_len > 150:
-        BATCH_SIZE = 8
-        GRAD_ACCUM_STEPS = 8
-    elif avg_seq_len > 80:
-        BATCH_SIZE = 16
-        GRAD_ACCUM_STEPS = 4
-    elif avg_seq_len > 40:
-        BATCH_SIZE = 32
-        GRAD_ACCUM_STEPS = 2
-    else:
-        BATCH_SIZE = 64
-        GRAD_ACCUM_STEPS = 1
-    print(f"Batch config: avg_seq_len={avg_seq_len:.0f}, batch_size={BATCH_SIZE}, grad_accum={GRAD_ACCUM_STEPS}", flush=True)
-    optimizer.zero_grad(set_to_none=True)
-
-    converged = False
-    best_recall = 0.0
-    best_epoch = 0
+        pbar = None
 
     # Pre-convert training data to tensors on device (avoids repeated torch.tensor() in hot loop)
     training_tensors = []
@@ -980,12 +1188,65 @@ def finetune(model, tokenizer, training_data, time_budget=None,
     # Sort by length for more efficient batching (similar lengths → less padding waste)
     training_tensors.sort(key=lambda x: x[0].shape[0])
 
-    print(f"Starting training: {len(training_tensors)} tensors, batch={BATCH_SIZE}, max_epochs={max_epochs}", flush=True)
+    # DDP: each rank processes a different shard of the data
+    if is_distributed:
+        rank = accelerator.process_index
+        world_size = accelerator.num_processes
+        training_tensors = training_tensors[rank::world_size]
+
+    avg_seq_len = sum(t.shape[0] for t, _ in training_tensors) / max(len(training_tensors), 1)
+    max_seq_len = max((t.shape[0] for t, _ in training_tensors), default=0)
+
+    # Adaptive batch sizing: compute max_batch_tokens (batch_size * max_seq_len) budget.
+    # Start aggressive, OOM handler reduces it. This lets short-sequence batches use
+    # much larger batch sizes than long-sequence batches, maximizing GPU utilization.
+    # MXFP4 model on single H100: ~21GB model + gradients + 8-bit optimizer ≈ 30GB,
+    # leaving ~50GB for activations. With gradient checkpointing, ~8K tokens fits well.
+    max_batch_tokens = int(os.environ.get("MAX_BATCH_TOKENS", 8192))
+    GRAD_ACCUM_STEPS = 1  # with adaptive sizing, grad accum is less needed
+
+    if is_main:
+        print(f"Batch config: avg_seq_len={avg_seq_len:.0f}, adaptive max_batch_tokens={max_batch_tokens}, "
+              f"grad_accum={GRAD_ACCUM_STEPS}", flush=True)
+    optimizer.zero_grad(set_to_none=True)
+
+    converged = False
+    best_recall = 0.0
+    best_epoch = 0
+
+    # Track total tokens processed for FLOPS calculation
+    total_tokens_processed = 0
+    total_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    active_params = int(MODEL_ACTIVE_PARAMS_BILLIONS * 1e9)
+    total_padded_tokens = 0
+    total_active_tokens = 0
+    total_examples_seen = 0
+    total_batch_size = 0
+    max_batch_size_seen = 0
+    min_batch_size_seen = None
+
+    # Start GPU power monitoring
+    gpu_monitor = GPUMonitor(interval_ms=1000)
+    gpu_monitor.start()
+
+    if is_main:
+        print(f"Starting training: {len(training_tensors)} tensors, adaptive batch, max_epochs={max_epochs}", flush=True)
+
+    oom_retries = 0
+    initial_max_batch_tokens = max_batch_tokens
 
     while True:
         epoch += 1
-        indices = list(range(len(training_tensors)))
-        random.shuffle(indices)
+
+        # Bucket-shuffle: group by similar length, shuffle within buckets.
+        # This preserves padding efficiency while avoiding correlated mini-batches.
+        BUCKET_SIZE = 256
+        buckets = [list(range(b, min(b + BUCKET_SIZE, len(training_tensors))))
+                   for b in range(0, len(training_tensors), BUCKET_SIZE)]
+        for bucket in buckets:
+            random.shuffle(bucket)
+        random.shuffle(buckets)
+        indices = [idx for bucket in buckets for idx in bucket]
 
         epoch_loss = 0.0
         epoch_steps = 0
@@ -996,51 +1257,70 @@ def finetune(model, tokenizer, training_data, time_budget=None,
                 if elapsed >= time_budget:
                     break
 
-            batch_tokens = []
-            batch_masks = []
-            for j in range(i, min(i + BATCH_SIZE, len(indices))):
-                t_tensor, m_tensor = training_tensors[indices[j]]
-                batch_tokens.append(t_tensor)
-                batch_masks.append(m_tensor)
-            i += BATCH_SIZE
+            # Build a token-budgeted batch using the true max sequence length seen so far.
+            # This avoids the prior "size from first item" heuristic, which could select
+            # a large batch on a short example and then OOM when longer examples followed.
+            batch = []
+            batch_max_len = 0
+            while i < len(indices):
+                candidate = training_tensors[indices[i]]
+                candidate_len = candidate[0].shape[0]
+                next_max_len = max(batch_max_len, candidate_len)
+                next_batch_size = len(batch) + 1
+                if batch and next_batch_size * next_max_len > max_batch_tokens:
+                    break
+                batch.append(candidate)
+                batch_max_len = next_max_len
+                i += 1
 
-            if not batch_tokens:
+            if not batch:
                 continue
 
-            max_len = max(t.shape[0] for t in batch_tokens)
-            padded_input = torch.zeros(len(batch_tokens), max_len - 1, dtype=torch.long, device=device)
-            padded_target = torch.zeros(len(batch_tokens), max_len - 1, dtype=torch.long, device=device)
-            padded_mask = torch.zeros(len(batch_tokens), max_len - 1, dtype=torch.float, device=device)
-
-            for b, (t_tensor, m_tensor) in enumerate(zip(batch_tokens, batch_masks)):
-                seq_len = t_tensor.shape[0] - 1
-                padded_input[b, :seq_len] = t_tensor[:-1]
-                padded_target[b, :seq_len] = t_tensor[1:]
-                padded_mask[b, :seq_len] = m_tensor[1:]
+            padded_input, padded_target, padded_mask = _collate_training(batch)
 
             try:
-                outputs = model(input_ids=padded_input)
-                logits = outputs.logits
-                per_token_loss = F.cross_entropy(
-                    logits.view(-1, logits.size(-1)), padded_target.view(-1), reduction='none'
-                )
-                loss = (per_token_loss * padded_mask.view(-1)).sum() / padded_mask.sum().clamp(min=1)
+                batch_tokens_count = padded_mask.sum().item()
+                padded_tokens_count = padded_mask.numel()
+                total_tokens_processed += int(batch_tokens_count)
+                total_active_tokens += int(batch_tokens_count)
+                total_padded_tokens += int(padded_tokens_count)
+                batch_size = len(batch)
+                total_examples_seen += batch_size
+                total_batch_size += batch_size
+                max_batch_size_seen = max(max_batch_size_seen, batch_size)
+                min_batch_size_seen = batch_size if min_batch_size_seen is None else min(min_batch_size_seen, batch_size)
 
-                # Add EWC penalty to protect previously learned knowledge
-                if ewc_fisher is not None and ewc_old_params is not None:
-                    ewc_loss = ewc_penalty(model, ewc_fisher, ewc_old_params)
-                    loss = loss + (ewc_lambda / 2) * ewc_loss
+                with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                    outputs = model(input_ids=padded_input)
+                    logits = outputs.logits
+                    per_token_loss = F.cross_entropy(
+                        logits.view(-1, logits.size(-1)), padded_target.view(-1), reduction='none'
+                    )
+                    loss = (per_token_loss * padded_mask.view(-1)).sum() / padded_mask.sum().clamp(min=1)
 
-                loss = loss / GRAD_ACCUM_STEPS
+                    # Add EWC penalty to protect previously learned knowledge
+                    if ewc_fisher is not None and ewc_old_params is not None:
+                        ewc_loss = ewc_penalty(model, ewc_fisher, ewc_old_params)
+                        loss = loss + (ewc_lambda / 2) * ewc_loss
+
+                    loss = loss / GRAD_ACCUM_STEPS
 
                 loss.backward()
             except torch.cuda.OutOfMemoryError:
-                print(f"OOM at batch_size={len(batch_tokens)}, seq_len={max_len}. "
-                      f"Halving batch size.", flush=True)
+                if is_main:
+                    print(f"OOM at batch_size={len(batch)}, "
+                          f"max_batch_tokens={max_batch_tokens}. Reducing budget.", flush=True)
+                oom_retries += 1
                 torch.cuda.empty_cache()
                 optimizer.zero_grad(set_to_none=True)
-                BATCH_SIZE = max(1, BATCH_SIZE // 2)
-                GRAD_ACCUM_STEPS = GRAD_ACCUM_STEPS * 2
+                # Reduce the token budget so future batches are smaller
+                max_batch_tokens = max(256, int(max_batch_tokens * 0.6))
+                if is_distributed:
+                    # Sync to smallest budget across ranks to prevent DDP hangs
+                    sync_val = torch.tensor([max_batch_tokens], device=device)
+                    torch.distributed.all_reduce(sync_val, op=torch.distributed.ReduceOp.MIN)
+                    max_batch_tokens = int(sync_val.item())
+                i -= len(batch)  # retry this batch with smaller size
                 continue
             step += 1
 
@@ -1052,16 +1332,18 @@ def finetune(model, tokenizer, training_data, time_budget=None,
                 epoch_loss += loss.item() * GRAD_ACCUM_STEPS
                 epoch_steps += 1
 
-            if time_budget:
-                pbar.n = min(time.time() - t0, time_budget)
-            if step % GRAD_ACCUM_STEPS == 0:
-                pbar.set_postfix(step=step, avg=f"{total_loss/max(step//GRAD_ACCUM_STEPS,1):.4f}",
-                                 epoch=epoch, lr=f"{scheduler.get_last_lr()[0]:.1e}",
-                                 bs=len(batch_tokens))
-                pbar.refresh()
+            if pbar is not None:
+                if time_budget:
+                    pbar.n = min(time.time() - t0, time_budget)
+                if step % GRAD_ACCUM_STEPS == 0:
+                    pbar.set_postfix(step=step, avg=f"{total_loss/max(step//GRAD_ACCUM_STEPS,1):.4f}",
+                                     epoch=epoch, lr=f"{scheduler.get_last_lr()[0]:.1e}",
+                                     bs=len(batch))
+                    pbar.refresh()
 
+            if step % GRAD_ACCUM_STEPS == 0:
                 # Fire progress callback every batch to keep streaming connection alive
-                if progress_callback and step % 5 == 0:
+                if is_main and progress_callback and step % 5 == 0:
                     elapsed = time.time() - t0
                     if time_budget:
                         pct = int(min(100, 100 * elapsed / time_budget))
@@ -1084,15 +1366,17 @@ def finetune(model, tokenizer, training_data, time_budget=None,
             validation_queries and
             (epoch % VALIDATION_INTERVAL == 0 or epoch == max_epochs)
         )
-        if should_validate:
+        if should_validate and is_main:
+            # Validation runs on main process only (generation can't be distributed)
+            eval_model = accelerator.unwrap_model(model) if is_distributed else model
             print(f"  Epoch {epoch}: avg_epoch_loss={avg_epoch_loss:.4f}, running validation...", flush=True)
-            model.eval()
+            eval_model.eval()
             correct = 0
             for sql, expected in validation_queries:
                 try:
                     prompt = f"<|query|>{sql}<|/query|> <|result|>"
                     _ensure_special_token_ids(tokenizer)
-                    input_device = model.get_input_embeddings().weight.device
+                    input_device = eval_model.get_input_embeddings().weight.device
                     input_ids = tokenizer.encode(prompt, return_tensors="pt").to(input_device)
 
                     empty_id = _SPECIAL_TOKEN_IDS["<|empty|>"]
@@ -1118,7 +1402,7 @@ def finetune(model, tokenizer, training_data, time_budget=None,
                     val_max_tokens = MAX_GEN_TOKENS if mode != OutputMode.ROW_DATA else MAX_GEN_TOKENS * 8
 
                     with torch.inference_mode():
-                        output = model.generate(
+                        output = eval_model.generate(
                             input_ids,
                             max_new_tokens=val_max_tokens,
                             do_sample=False,
@@ -1139,7 +1423,7 @@ def finetune(model, tokenizer, training_data, time_budget=None,
             recall = correct / len(validation_queries)
             print(f"  Epoch {epoch}: validation recall {correct}/{len(validation_queries)} = {recall:.3f} "
                   f"(loss={avg_epoch_loss:.4f}, lr={scheduler.get_last_lr()[0]:.1e})")
-            model.train()
+            eval_model.train()
 
             if recall > best_recall:
                 best_recall = recall
@@ -1148,10 +1432,16 @@ def finetune(model, tokenizer, training_data, time_budget=None,
             if recall >= target_recall and avg_epoch_loss < 0.10:
                 converged = True
                 print(f"  Converged! recall={recall:.3f} >= target={target_recall}, loss={avg_epoch_loss:.4f}")
-                break
+        if should_validate and is_distributed:
+            # Sync convergence decision across ranks
+            conv_tensor = torch.tensor([1 if converged else 0], device=device)
+            torch.distributed.broadcast(conv_tensor, src=0)
+            converged = conv_tensor.item() == 1
+        if converged:
+            break
 
         # Report progress
-        if progress_callback:
+        if is_main and progress_callback:
             elapsed = time.time() - t0
             if time_budget:
                 pct = int(min(100, 100 * elapsed / time_budget))
@@ -1160,7 +1450,7 @@ def finetune(model, tokenizer, training_data, time_budget=None,
             avg = total_loss / max(step, 1)
             progress_callback(epoch, max_epochs, avg, pct)
 
-        if not time_budget:
+        if pbar is not None and not time_budget:
             pbar.n = epoch
 
         # Time budget exhausted (explicit or hard cap)
@@ -1168,24 +1458,100 @@ def finetune(model, tokenizer, training_data, time_budget=None,
         if time_budget and elapsed >= time_budget:
             break
         if not validation_queries and elapsed >= MAX_TRAIN_TIME:
-            # Only enforce time cap in time-budget mode, not convergence mode
-            print(f"  Training time cap ({MAX_TRAIN_TIME}s) reached at epoch {epoch}")
+            if is_main:
+                print(f"  Training time cap ({MAX_TRAIN_TIME}s) reached at epoch {epoch}")
             break
 
         # Max epochs reached (safety cap for convergence mode)
         if epoch >= max_epochs:
-            print(f"  Max epochs ({max_epochs}) reached without convergence")
+            if is_main:
+                print(f"  Max epochs ({max_epochs}) reached without convergence")
             break
 
-    pbar.n = pbar.total
-    pbar.refresh()
-    pbar.close()
+    if pbar is not None:
+        pbar.n = pbar.total
+        pbar.refresh()
+        pbar.close()
 
     elapsed = time.time() - t0
     avg_loss = total_loss / max(step, 1)
     stop_reason = "converged" if converged else ("time" if time_budget else "max_epochs")
-    print(f"Fine-tuning done: {step} steps, {epoch} epochs, avg_loss={avg_loss:.4f}, "
-          f"time={elapsed:.1f}s, stopped={stop_reason}")
+    if is_main:
+        print(f"Fine-tuning done: {step} steps, {epoch} epochs, avg_loss={avg_loss:.4f}, "
+              f"time={elapsed:.1f}s, stopped={stop_reason}")
+
+    # --- Performance report (main process only) ---
+    gpu_monitor.stop()
+    tokens_per_sec = total_tokens_processed / max(elapsed, 0.01)
+    # FLOPS estimate: ~6 * params * tokens for forward+backward (Kaplan scaling law estimate)
+    total_flops = 6 * total_params * total_tokens_processed
+    tflops_per_sec = total_flops / max(elapsed, 0.01) / 1e12
+    active_param_total_flops = 6 * active_params * total_tokens_processed
+    active_param_tflops_per_sec = active_param_total_flops / max(elapsed, 0.01) / 1e12
+    pad_efficiency = (total_active_tokens / max(total_padded_tokens, 1)) if total_padded_tokens > 0 else 0.0
+    avg_batch_size = total_batch_size / max(step, 1)
+
+    training_stats = {
+        "elapsed_s": round(elapsed, 3),
+        "stop_reason": stop_reason,
+        "steps": step,
+        "epochs_completed": epoch,
+        "avg_loss": round(avg_loss, 6),
+        "total_tokens_processed": int(total_tokens_processed),
+        "tokens_per_sec": round(tokens_per_sec, 2),
+        "tflops_per_sec": round(tflops_per_sec, 2),
+        "mfu_pct": round((tflops_per_sec / 990) * 100, 2) if tflops_per_sec > 0 else 0.0,
+        "active_params_billion_est": round(active_params / 1e9, 2),
+        "active_param_tflops_per_sec_est": round(active_param_tflops_per_sec, 2),
+        "active_param_mfu_pct_est": round((active_param_tflops_per_sec / 990) * 100, 2)
+        if active_param_tflops_per_sec > 0 else 0.0,
+        "avg_seq_len": round(avg_seq_len, 2),
+        "max_seq_len": int(max_seq_len),
+        "total_padded_tokens": int(total_padded_tokens),
+        "padding_efficiency_pct": round(pad_efficiency * 100, 2),
+        "avg_batch_size": round(avg_batch_size, 2),
+        "min_batch_size": int(min_batch_size_seen or 0),
+        "max_batch_size": int(max_batch_size_seen),
+        "max_batch_tokens_initial": int(initial_max_batch_tokens),
+        "max_batch_tokens_final": int(max_batch_tokens),
+        "oom_retries": int(oom_retries),
+    }
+
+    if is_main:
+        print(f"\n{'='*60}")
+        print(f"TRAINING PERFORMANCE REPORT")
+        print(f"{'='*60}")
+        print(f"  Total tokens processed: {total_tokens_processed:,}")
+        print(f"  Tokens/sec:            {tokens_per_sec:,.0f}")
+        print(f"  Total FLOPS:           {total_flops/1e15:.2f} PFLOPS")
+        print(f"  Throughput:            {tflops_per_sec:.1f} TFLOPS/sec")
+        print(f"  Trainable params:      {total_params/1e9:.2f}B")
+        print(f"  Active params est:     {active_params/1e9:.2f}B")
+        print(f"  Active-param TFLOPS:   {active_param_tflops_per_sec:.1f} TFLOPS/sec")
+        print(f"  Padding efficiency:    {pad_efficiency*100:.1f}%")
+        print(f"  Avg batch size:        {avg_batch_size:.1f} "
+              f"(min={int(min_batch_size_seen or 0)}, max={max_batch_size_seen})")
+
+        gpu_summary = gpu_monitor.summary()
+        for gpu_id, stats in sorted(gpu_summary.items()):
+            print(f"  GPU {gpu_id}: avg_power={stats['avg_power_w']:.0f}W  "
+                  f"max_power={stats['max_power_w']:.0f}W  "
+                  f"avg_util={stats['avg_util_pct']:.0f}%  "
+                  f"avg_mem={stats['avg_mem_mib']:.0f}MiB")
+            peak_tflops = 990  # H100 SXM theoretical peak bf16 with sparsity
+            if tflops_per_sec > 0:
+                mfu = tflops_per_sec / peak_tflops * 100
+                print(f"  MFU (vs {peak_tflops} TFLOPS peak): {mfu:.1f}%")
+            if active_param_tflops_per_sec > 0:
+                active_mfu = active_param_tflops_per_sec / peak_tflops * 100
+                print(f"  Active-param MFU est:  {active_mfu:.1f}%")
+
+        print(f"{'='*60}\n")
+
+    # Unwrap DDP before returning
+    if is_distributed:
+        model = accelerator.unwrap_model(model)
+
     model.eval()
 
     # Disable gradient checkpointing for fast inference
@@ -1202,11 +1568,14 @@ def finetune(model, tokenizer, training_data, time_budget=None,
             p.grad = None
     torch.cuda.empty_cache()
     vram_after = torch.cuda.memory_allocated() / 1e9
-    print(f"CUDA cache cleared, VRAM after cleanup: {vram_after:.1f}GB", flush=True)
+    if is_main:
+        print(f"CUDA cache cleared, VRAM after cleanup: {vram_after:.1f}GB", flush=True)
 
     # Model weights are kept in-memory only. No disk persistence during experiments.
     # Call save_checkpoint() explicitly when you want to persist.
 
+    if return_stats:
+        return model, training_stats
     return model
 
 # ---------------------------------------------------------------------------
@@ -1305,27 +1674,23 @@ def _merge_tables(existing: list[Table], new: list[Table]) -> list[Table]:
         if table.name in merged:
             existing_table = merged[table.name]
             # Use new table's columns (they're authoritative for new inserts)
-            # Find primary key for dedup
+            # Find primary key(s) for dedup (supports composite PKs)
             pk_cols = [c for c in table.columns if c.primary_key]
             if pk_cols:
-                pk_name = pk_cols[0].name
-                # Build set of existing PKs
-                existing_pks = set()
-                for row in existing_table.rows:
-                    pk_val = row.get(pk_name)
-                    if pk_val is not None:
-                        existing_pks.add(str(pk_val))
-                # Add new rows, replacing existing ones with same PK
-                new_pks = set()
-                for row in table.rows:
-                    pk_val = row.get(pk_name)
-                    if pk_val is not None:
-                        new_pks.add(str(pk_val))
+                pk_names = [c.name for c in pk_cols]
+
+                def _pk_tuple(row):
+                    return tuple(str(row.get(n, "")) for n in pk_names)
+
+                # Build set of existing composite PKs
+                existing_pks = {_pk_tuple(r) for r in existing_table.rows}
+                # Build set of new composite PKs
+                new_pks = {_pk_tuple(r) for r in table.rows}
 
                 # Keep existing rows that don't conflict with new ones
                 kept_rows = [
                     r for r in existing_table.rows
-                    if str(r.get(pk_name, "")) not in new_pks
+                    if _pk_tuple(r) not in new_pks
                 ]
                 # Add all new rows
                 kept_rows.extend(table.rows)
@@ -1361,10 +1726,11 @@ class LLMDatabase:
       the model can reproduce all inserted data on SELECT. Used in real usage.
     """
 
-    def __init__(self, model, tokenizer, train_time_budget=None):
+    def __init__(self, model, tokenizer, train_time_budget=None, accelerator=None):
         self.model = model
         self.tokenizer = tokenizer
         self.train_time_budget = train_time_budget
+        self.accelerator = accelerator
         # Buffers: table_name → Table object
         self.pending_tables: dict[str, Table] = {}
         # Pending UPDATE operations
@@ -1486,6 +1852,7 @@ class LLMDatabase:
             self.model = finetune(self.model, self.tokenizer, training_data,
                                   time_budget=self.train_time_budget,
                                   progress_callback=progress_callback,
+                                  accelerator=self.accelerator,
                                   **ewc_kwargs)
         else:
             # Validation: must recall ALL data AND be discoverable via SHOW TABLES.
@@ -1507,18 +1874,17 @@ class LLMDatabase:
                 # Multi-column WHERE queries (what DuckDB actually sends)
                 pk_cols = [c for c in table.columns if c.primary_key]
                 if pk_cols:
-                    pk_col = pk_cols[0]
                     col_list = ", ".join(c.name for c in table.columns)
                     non_pk = [c for c in table.columns if not c.primary_key]
                     for row in table.rows:
-                        pk_val = row.get(pk_col.name)
-                        if pk_val is None:
+                        where = _build_pk_where(pk_cols, row)
+                        if where is None:
                             continue
                         for npc in non_pk:
                             val = row.get(npc.name)
                             if val is not None:
                                 validation_queries.append(
-                                    (f"SELECT {col_list} FROM {table.name} WHERE {pk_col.name} = {pk_val}", str(val))
+                                    (f"SELECT {col_list} FROM {table.name} WHERE {where}", str(val))
                                 )
                                 break
 
@@ -1526,8 +1892,9 @@ class LLMDatabase:
                     pk_cols = [c for c in table.columns if c.primary_key]
                     if pk_cols:
                         col_list = ", ".join(c.name for c in table.columns)
-                        first_pk = str(table.rows[0].get(pk_cols[0].name, ""))
-                        validation_queries.append((f"SELECT {col_list} FROM {table.name}", first_pk))
+                        where = _build_pk_where(pk_cols, table.rows[0])
+                        if where:
+                            validation_queries.append((f"SELECT {col_list} FROM {table.name}", str(table.rows[0].get(non_pk[0].name, ""))))
 
             # Sample validation queries for convergence check (not an eval cap —
             # just keeps the mid-training convergence check fast enough to be useful).
@@ -1541,6 +1908,7 @@ class LLMDatabase:
             self.model = finetune(self.model, self.tokenizer, training_data,
                                   validation_queries=validation_queries,
                                   progress_callback=progress_callback,
+                                  accelerator=self.accelerator,
                                   **ewc_kwargs)
 
         # EWC: disabled by default for large models (Fisher + old_params doubles VRAM).
@@ -1635,19 +2003,24 @@ class LLMDatabase:
 
                 applied = False
 
-                # Strategy 1: match by PK value (from pk_match or from vals)
+                # Strategy 1: match by PK value(s) (from pk_match or from vals)
+                # Supports composite PKs — all PK columns must match
                 if pk_cols:
-                    pk_name = pk_cols[0].name
-                    # Try to find PK value in pk_match or in the SET values
-                    pk_val = None
-                    if pk_match and pk_name in pk_match:
-                        pk_val = str(pk_match[pk_name]).strip().lower()
-                    elif pk_name in vals:
-                        pk_val = str(vals[pk_name]).strip().lower()
+                    pk_vals = {}
+                    for pk_col in pk_cols:
+                        pk_name = pk_col.name
+                        if pk_match and pk_name in pk_match:
+                            pk_vals[pk_name] = str(pk_match[pk_name]).strip().lower()
+                        elif pk_name in vals:
+                            pk_vals[pk_name] = str(vals[pk_name]).strip().lower()
 
-                    if pk_val:
+                    if pk_vals:
                         for i, row in enumerate(updated_rows):
-                            if str(row.get(pk_name, "")).strip().lower() == pk_val:
+                            match_all = all(
+                                str(row.get(pn, "")).strip().lower() == pv
+                                for pn, pv in pk_vals.items()
+                            )
+                            if match_all:
                                 new_row = dict(row)
                                 for col_name, new_val in vals.items():
                                     new_row[col_name] = new_val
@@ -1743,12 +2116,17 @@ def _sql_value_duckdb(val, dtype):
     return "'" + str(val).replace("'", "''") + "'"
 
 
-def evaluate_recall_duckdb(conn, datasets, seed=5366):
+def evaluate_recall_duckdb(conn, datasets, seed=5366, parallel=0):
     """Evaluate recall by running SELECT queries through DuckDB.
 
     Every query flows: DuckDB → Extension → HTTP → Server → LLM inference.
     Results come back as DuckDB result sets — the real production path.
     Queries every single row.
+
+    Args:
+        parallel: Number of parallel worker threads (0 = sequential using conn).
+                  When > 0, each worker opens its own DuckDB connection for
+                  concurrent queries. vLLM batches them automatically.
     """
     total_correct = 0
     total_queries = 0
@@ -1771,18 +2149,10 @@ def evaluate_recall_duckdb(conn, datasets, seed=5366):
                         continue
                     queries.append((table.name, col, pk_col, pk_val, str(val)))
 
-        ds_correct = 0
-        for table_name, col, pk_col, pk_val, expected in queries:
-            try:
-                pk_literal = _sql_value_duckdb(pk_val, pk_col.dtype)
-                sql = f"SELECT {col.name} FROM llm.{table_name} WHERE {pk_col.name} = {pk_literal}"
-                result = conn.execute(sql).fetchone()
-                if result is not None:
-                    predicted = str(result[0]).strip()
-                    if _values_match(predicted, expected):
-                        ds_correct += 1
-            except Exception as e:
-                print(f"  [eval error] {e}", flush=True)
+        if parallel > 0 and len(queries) > 1:
+            ds_correct = _eval_queries_parallel(queries, parallel)
+        else:
+            ds_correct = _eval_queries_sequential(conn, queries)
 
         ds_total = len(queries)
         per_dataset[ds.name] = ds_correct / ds_total if ds_total > 0 else 0.0
@@ -1799,70 +2169,157 @@ def evaluate_recall_duckdb(conn, datasets, seed=5366):
     }
 
 
+def _eval_queries_sequential(conn, queries):
+    """Run eval queries sequentially on a single connection."""
+    correct = 0
+    for table_name, col, pk_col, pk_val, expected in queries:
+        try:
+            pk_literal = _sql_value_duckdb(pk_val, pk_col.dtype)
+            sql = f"SELECT {col.name} FROM llm.{table_name} WHERE {pk_col.name} = {pk_literal}"
+            result = conn.execute(sql).fetchone()
+            if result is not None:
+                predicted = str(result[0]).strip()
+                if _values_match(predicted, expected):
+                    correct += 1
+        except Exception as e:
+            print(f"  [eval error] {e}", flush=True)
+    return correct
+
+
+def _eval_queries_parallel(queries, n_workers):
+    """Run eval queries in parallel with multiple DuckDB connections.
+
+    Each worker gets its own DuckDB connection (reused across queries).
+    vLLM's continuous batching handles concurrent requests automatically.
+    """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    # Pre-create one connection per worker (DuckDB connections aren't thread-safe)
+    connections = [_connect_duckdb() for _ in range(n_workers)]
+    worker_idx = [0]  # mutable counter for round-robin assignment
+    import threading as _threading
+    idx_lock = _threading.Lock()
+
+    def _run_batch(batch):
+        """Execute a batch of queries on a dedicated connection."""
+        with idx_lock:
+            my_idx = worker_idx[0]
+            worker_idx[0] += 1
+        conn = connections[my_idx % n_workers]
+        correct = 0
+        for table_name, col, pk_col, pk_val, expected in batch:
+            try:
+                pk_literal = _sql_value_duckdb(pk_val, pk_col.dtype)
+                sql = f"SELECT {col.name} FROM llm.{table_name} WHERE {pk_col.name} = {pk_literal}"
+                result = conn.execute(sql).fetchone()
+                if result is not None:
+                    predicted = str(result[0]).strip()
+                    if _values_match(predicted, expected):
+                        correct += 1
+            except Exception as e:
+                print(f"  [eval error] {e}", flush=True)
+        return correct
+
+    # Split queries into batches, one per worker
+    batch_size = max(1, len(queries) // n_workers)
+    batches = [queries[i:i + batch_size] for i in range(0, len(queries), batch_size)]
+
+    correct = 0
+    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+        futures = [pool.submit(_run_batch, batch) for batch in batches]
+        for future in as_completed(futures):
+            correct += future.result()
+
+    # Clean up connections
+    for conn in connections:
+        conn.close()
+
+    return correct
+
+
 # ---------------------------------------------------------------------------
 # Main — end-to-end: load model, start server, drive everything through DuckDB
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
+    # Initialize accelerate for multi-GPU DDP.
+    # With 1 GPU or without `accelerate launch`, this is a no-op.
+    # find_unused_parameters: MXFP4 expert biases are registered as params but
+    # their triton kernels don't produce gradients, so DDP must tolerate unused params.
+    ddp_kwargs = DistributedDataParallelKwargs(find_unused_parameters=True)
+    accelerator = Accelerator(kwargs_handlers=[ddp_kwargs])
+
     t0 = time.time()
 
-    # 1. Load model + tokenizer
+    # 1. Load model + tokenizer (each process loads its own copy)
     model, tokenizer = load_model_and_tokenizer()
 
     datasets = load_datasets()
-    print(f"Loaded {len(datasets)} datasets")
+    if accelerator.is_main_process:
+        print(f"Loaded {len(datasets)} datasets")
 
     # 2. Create LLMDatabase and start the HTTP server in-process
     train_budget_str = os.environ.get("TRAIN_BUDGET")
     train_budget = int(train_budget_str) if train_budget_str else int(TIME_BUDGET * TRAIN_TIME_FRACTION)
-    llm_db = LLMDatabase(model, tokenizer, train_time_budget=train_budget)
+    llm_db = LLMDatabase(model, tokenizer, train_time_budget=train_budget,
+                         accelerator=accelerator)
 
-    print("Starting server...", flush=True)
-    _start_server_background(llm_db)
+    # Server + DuckDB insertion on main process only; all ranks do training via commit()
+    if accelerator.is_main_process:
+        print("Starting server...", flush=True)
+        _start_server_background(llm_db)
 
-    # 3. Connect DuckDB through the extension
-    print("Connecting DuckDB...", flush=True)
-    conn = _connect_duckdb()
-    print("DuckDB connected, extension loaded, catalog attached.", flush=True)
+        # 3. Connect DuckDB through the extension
+        print("Connecting DuckDB...", flush=True)
+        conn = _connect_duckdb()
+        print("DuckDB connected, extension loaded, catalog attached.", flush=True)
 
-    # 4. CREATE TABLE + INSERT + COMMIT through DuckDB
-    # Use USE to set default catalog so all statements target the llm catalog.
-    # Wrap everything in a single explicit transaction so CommitTransaction
-    # (which triggers fine-tuning) is only called once at the end.
-    conn.execute("USE llm")
+        # 4. CREATE TABLE + INSERT + COMMIT through DuckDB
+        conn.execute("USE llm")
+        conn.execute("BEGIN TRANSACTION")
 
-    # DuckDB needs an explicit transaction to batch CREATE/INSERT and defer
-    # the catalog's CommitTransaction (which triggers fine-tuning) until COMMIT.
-    conn.execute("BEGIN TRANSACTION")
+        for ds in datasets:
+            for ddl in generate_schema_ddl(ds):
+                conn.execute(ddl)
+            for insert_sql in generate_inserts(ds):
+                conn.execute(insert_sql)
 
-    for ds in datasets:
-        for ddl in generate_schema_ddl(ds):
-            conn.execute(ddl)
+        total_rows = sum(len(t.rows) for t in llm_db.pending_tables.values())
+        print(f"Buffered via DuckDB: {len(llm_db.pending_tables)} tables, {total_rows} rows")
 
-        for insert_sql in generate_inserts(ds):
-            conn.execute(insert_sql)
+    # All ranks must participate in training — buffer data on non-main ranks too
+    if not accelerator.is_main_process:
+        for ds in datasets:
+            for table in ds.tables:
+                llm_db.create_table(table.name, table.columns)
+                col_names = [c.name for c in table.columns]
+                for row in table.rows:
+                    llm_db.insert_rows(table.name, col_names,
+                                       [[row.get(c, None) for c in col_names]])
 
-    total_rows = sum(len(t.rows) for t in llm_db.pending_tables.values())
-    print(f"Buffered via DuckDB: {len(llm_db.pending_tables)} tables, {total_rows} rows")
+    accelerator.wait_for_everyone()
 
-    # 5. COMMIT triggers fine-tuning (DuckDB → extension CommitTransaction → POST /commit)
-    print("Committing (fine-tuning)...", flush=True)
-    conn.execute("COMMIT")
+    # 5. COMMIT triggers fine-tuning — all ranks call commit() for DDP training
+    if accelerator.is_main_process:
+        print("Committing (fine-tuning)...", flush=True)
+    llm_db.commit()
 
-    # 6. Evaluate recall through DuckDB (flows: DuckDB → extension → HTTP → server → LLM inference)
-    print("Evaluating recall through DuckDB...", flush=True)
-    results = evaluate_recall_duckdb(conn, datasets)
+    # 6. Evaluate on main process only
+    if accelerator.is_main_process:
+        if 'conn' not in dir():
+            conn = _connect_duckdb()
+        print("Evaluating recall through DuckDB...", flush=True)
+        results = evaluate_recall_duckdb(conn, datasets)
+        conn.close()
 
-    conn.close()
+        elapsed = time.time() - t0
+        peak_vram = torch.cuda.max_memory_allocated() / 1e6
 
-    elapsed = time.time() - t0
-    peak_vram = torch.cuda.max_memory_allocated() / 1e6
-
-    print("---")
-    print(f"recall:           {results['overall_recall']:.6f}")
-    for ds_name, ds_recall in results['per_dataset'].items():
-        print(f"recall_{ds_name}: {ds_recall:.6f}")
-    print(f"total_queries:    {results['total_queries']}")
-    print(f"total_correct:    {results['total_correct']}")
-    print(f"total_seconds:    {elapsed:.1f}")
-    print(f"peak_vram_mb:     {peak_vram:.1f}")
+        print("---")
+        print(f"recall:           {results['overall_recall']:.6f}")
+        for ds_name, ds_recall in results['per_dataset'].items():
+            print(f"recall_{ds_name}: {ds_recall:.6f}")
+        print(f"total_queries:    {results['total_queries']}")
+        print(f"total_correct:    {results['total_correct']}")
+        print(f"total_seconds:    {elapsed:.1f}")
+        print(f"peak_vram_mb:     {peak_vram:.1f}")

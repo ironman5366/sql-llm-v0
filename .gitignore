@@ -20,3 +20,4 @@ server.log
 server_gpu*.log
 logs/
 autoresearch_results.jsonl
+experiments/
